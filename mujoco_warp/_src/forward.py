@@ -2281,6 +2281,8 @@ def discrete(m: Model, d: Data):
 @event_scope
 def step(m: Model, d: Data):
   """Advance simulation."""
+  if nim_cpu.try_step_euler_fused(m, d):
+    return
   forward(m, d)
 
   if m.opt.integrator == IntegratorType.EULER:

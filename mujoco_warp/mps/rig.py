@@ -46,6 +46,9 @@ OP_SPHERE_CAPSULE = 3  # 1 point
 OP_CAPSULE_CAPSULE = 4  # 2 points
 OP_PLANE_MESH = 5  # up to 4 convex-hull points
 OP_SDF = 6  # 1 point (halton initpoints + gradient descent, mjwarp-style)
+OP_PLANE_BOX = 7  # up to 4 face points
+OP_CAPSULE_BOX = 8  # 1 point (alternating projection)
+OP_SPHERE_BOX = 9  # 1 point (alternating projection)
 
 _GEOM = mujoco.mjtGeom
 _OPCODE_TABLE = {
@@ -55,6 +58,9 @@ _OPCODE_TABLE = {
   (_GEOM.mjGEOM_SPHERE, _GEOM.mjGEOM_CAPSULE): OP_SPHERE_CAPSULE,
   (_GEOM.mjGEOM_CAPSULE, _GEOM.mjGEOM_CAPSULE): OP_CAPSULE_CAPSULE,
   (_GEOM.mjGEOM_PLANE, _GEOM.mjGEOM_MESH): OP_PLANE_MESH,
+  (_GEOM.mjGEOM_PLANE, _GEOM.mjGEOM_BOX): OP_PLANE_BOX,
+  (_GEOM.mjGEOM_CAPSULE, _GEOM.mjGEOM_BOX): OP_CAPSULE_BOX,
+  (_GEOM.mjGEOM_SPHERE, _GEOM.mjGEOM_BOX): OP_SPHERE_BOX,
 }
 
 # geom types a plugin SDF can pair with (analytic SDFs in the MSL helper)
@@ -72,7 +78,7 @@ KIND_NUT = 1
 
 # max points emitted per opcode (plane-capsule: both capsule ends;
 # SDF: the 6 smallest-distinct candidates, matching the mps kernel arrays)
-POINTS_PER_OPCODE = (1, 2, 1, 1, 2, 4, 6)
+POINTS_PER_OPCODE = (1, 2, 1, 1, 2, 4, 6, 4, 1, 1)
 
 
 def _sdf_plugin_kinds() -> dict:
@@ -493,3 +499,244 @@ class Rig:
     # support of length num uses the first num(num+1)/2 slots
     full = [(i, j) for i in range(nv) for j in range(i + 1)]
     self.tri_full = np.asarray(full, np.int32).reshape(-1) if full else np.zeros(0, np.int32)
+
+    # ---- body depth levels + descending child CSR for SIMDgroup tree sweeps
+    bdepth = np.zeros(self.nbody, np.int32)
+    for b in range(1, self.nbody):
+      pid = int(self.body_parentid[b])
+      bdepth[b] = 0 if (pid < 0 or pid == b) else bdepth[pid] + 1
+    self.nbody_lvl = int(bdepth.max()) + 1 if self.nbody > 0 else 1
+    lvl_ptr = np.zeros(self.nbody_lvl + 1, np.int32)
+    lvl_idx = []
+    for lv in range(self.nbody_lvl):
+      bs = [b for b in range(self.nbody) if int(bdepth[b]) == lv]
+      lvl_idx.extend(bs)
+      lvl_ptr[lv + 1] = len(lvl_idx)
+    self.body_lvl_ptr = np.ascontiguousarray(lvl_ptr)
+    self.body_lvl_idx = np.asarray(lvl_idx, np.int32)
+
+    ch_lists = [[] for _ in range(self.nbody)]
+    for b in range(self.nbody - 1, 0, -1):
+      pid = int(self.body_parentid[b])
+      if 0 <= pid < self.nbody and pid != b:
+        ch_lists[pid].append(b)
+    ch_ptr = np.zeros(self.nbody + 1, np.int32)
+    ch_idx = []
+    for b in range(self.nbody):
+      ch_idx.extend(ch_lists[b])
+      ch_ptr[b + 1] = len(ch_idx)
+    self.body_ch_ptr = np.ascontiguousarray(ch_ptr)
+    self.body_ch_idx = np.asarray(ch_idx, np.int32) if ch_idx else np.zeros(1, np.int32)
+
+    # ---- CSR of subtree bodies per body (eliminates multi-level upward barriers)
+    sub_lists = [[b] for b in range(self.nbody)]
+    for b in range(self.nbody - 1, 0, -1):
+      pid = int(self.body_parentid[b])
+      if 0 <= pid < self.nbody and pid != b:
+        sub_lists[pid].extend(sub_lists[b])
+    bsub_ptr = np.zeros(self.nbody + 1, np.int32)
+    bsub_idx = []
+    for b in range(self.nbody):
+      bsub_idx.extend(sub_lists[b])
+      bsub_ptr[b + 1] = len(bsub_idx)
+    self.body_sub_ptr = np.ascontiguousarray(bsub_ptr)
+    self.body_sub_idx = np.asarray(bsub_idx, np.int32) if bsub_idx else np.zeros(1, np.int32)
+    self.root_ids = np.asarray(sorted(set(int(x) for x in self.body_rootid.tolist())), np.int32)
+    self.nroots = len(self.root_ids)
+
+    # ---- CSR of ancestor dofs per body for single-wave spatial velocity sweeps
+    banc_ptr = np.zeros(self.nbody + 1, np.int32)
+    banc_idx = []
+    for b in range(self.nbody):
+      ds = [int(d) for d in np.nonzero(self.body_isdofancestor[b])[0]]
+      banc_idx.extend(ds)
+      banc_ptr[b + 1] = len(banc_idx)
+    self.body_anc_ptr = np.ascontiguousarray(banc_ptr)
+    self.body_anc_idx = np.asarray(banc_idx, np.int32) if banc_idx else np.zeros(1, np.int32)
+
+    # ---- opcode specialization + contact capacity bounds for fused step_v3
+    self.ops_present = frozenset(int(x) for x in self.pair_op.tolist())
+    self.max_pts_per_pair = max([POINTS_PER_OPCODE[op] for op in self.ops_present], default=1)
+    self.max_ndim = int(self.pair_ndim.max()) if self.npairc > 0 else 1
+    min_ndim = int(self.pair_ndim.min()) if self.npairc > 0 else 1
+    raw_con_cap = max(1, (self.rowcap - self.nfr) // max(1, min_ndim)) if self.npairc > 0 else 1
+    cap_bound = 28 if nv <= 32 else max(40, self.contact_row_cap // 2)
+    self.max_con_cap = min(raw_con_cap, cap_bound)
+    self.max_root_id = int(self.body_rootid.max()) if self.nbody > 0 else 0
+    act_dofs = [int(self.jnt_dofadr[int(self.actuator_trnid[u, 0])]) for u in range(self.nu)]
+    self.act_unique_dofs = len(set(act_dofs)) == self.nu
+
+    # ---- dof depth levels for parallel tree LDL^T (exact M and M + dt*damping solves)
+    self.ndof_lvl = int(self.dof_depth.max()) + 1 if nv > 0 else 1
+    dlvl_ptr = np.zeros(self.ndof_lvl + 1, np.int32)
+    dlvl_idx = []
+    for lv in range(self.ndof_lvl):
+      ds = [d for d in range(nv) if int(self.dof_depth[d]) == lv]
+      dlvl_idx.extend(ds)
+      dlvl_ptr[lv + 1] = len(dlvl_idx)
+    self.dof_lvl_ptr = np.ascontiguousarray(dlvl_ptr)
+    self.dof_lvl_idx = np.asarray(dlvl_idx, np.int32) if dlvl_idx else np.zeros(1, np.int32)
+
+    # ---- contiguous kinematic-tree blocks for multi-tree block-diagonal Cholesky
+    tree_blocks = []
+    if nv > 0:
+      dof_roots = [int(self.body_rootid[int(self.dof_bodyid[d])]) for d in range(nv)]
+      cur_r, s_d = dof_roots[0], 0
+      seen = {cur_r}
+      contiguous = True
+      for d in range(1, nv):
+        r = dof_roots[d]
+        if r != cur_r:
+          if r in seen:
+            contiguous = False
+            break
+          tree_blocks.append((s_d, d - s_d, cur_r))
+          seen.add(r)
+          cur_r, s_d = r, d
+      if contiguous:
+        tree_blocks.append((s_d, nv - s_d, cur_r))
+        for b0, bn, _ in tree_blocks:
+          for d in range(b0, b0 + bn):
+            p = int(self.dof_parentid[d])
+            if p >= 0 and not (b0 <= p < b0 + bn):
+              contiguous = False
+              break
+      if not contiguous:
+        tree_blocks = [(0, nv, -1)]
+    self.ntree_blocks = len(tree_blocks)
+    self.max_tree_nv = max((bn for _, bn, _ in tree_blocks), default=0)
+    bns = {bn for _, bn, _ in tree_blocks}
+    self.uniform_tree_nv = next(iter(bns)) if len(bns) == 1 else 0
+    self.tree_dof_adr = np.asarray([b0 for b0, _, _ in tree_blocks], np.int32) if tree_blocks else np.zeros(1, np.int32)
+    self.tree_dof_num = np.asarray([bn for _, bn, _ in tree_blocks], np.int32) if tree_blocks else np.zeros(1, np.int32)
+    root_to_tree = {r: ti for ti, (_, _, r) in enumerate(tree_blocks)} if self.ntree_blocks > 1 else {}
+    pair_cross = np.zeros(max(1, self.npairc), np.int32)
+    pair_off_tree = np.zeros(max(1, self.npairc), np.int32)
+    if self.npairc > 0:
+      for p in range(self.npairc):
+        if self.ntree_blocks > 1:
+          b1, b2 = int(self.pair_body1[p]), int(self.pair_body2[p])
+          if b1 > 0 and b2 > 0:
+            t1 = root_to_tree.get(int(self.body_rootid[b1]), -1)
+            t2 = root_to_tree.get(int(self.body_rootid[b2]), -2)
+            if t1 != t2:
+              pair_cross[p] = 1
+        meta = self.nfrlim + p
+        sn = int(self.sup_num[meta])
+        if sn > 1:
+          dofs = self.sup_dofs[meta, :sn]
+          deepest = int(dofs[-1])
+          cset = {int(x) for x in self.dof_pad[deepest] if x >= 0}
+          ok = all(int(d) in cset for d in dofs)
+          if ok:
+            for ka in range(sn):
+              da = int(dofs[ka])
+              for kb in range(ka + 1):
+                db = int(dofs[kb])
+                sl = int(self.dof_depth[da] - self.dof_depth[db])
+                if sl < 0 or sl >= self.dof_nch or int(self.dof_pad[da, sl]) != db:
+                  ok = False
+                  break
+              if not ok:
+                break
+          if not ok:
+            pair_off_tree[p] = 1
+    self.pair_cross = pair_cross
+    self.pair_off_tree = pair_off_tree
+    self.any_off_tree = bool(self.pair_off_tree.any())
+
+    # ---- tree CSR, local 32-bit ancestor masks, and world-contact flags
+    self.dof_cnum = (
+      np.asarray([int(np.sum(self.dof_pad[d, 1:] >= 0)) for d in range(nv)], np.int32)
+      if nv > 0
+      else np.zeros(1, np.int32)
+    )
+    h_radr = np.zeros(max(1, nv), np.int32)
+    cur_h = 0
+    for d in range(nv):
+      h_radr[d] = cur_h
+      cur_h += 1 + int(self.dof_cnum[d])
+    self.dof_h_rowadr = h_radr
+    self.nz_tree_h = max(1, cur_h)
+
+    dof_tid = np.zeros(max(1, nv), np.int32)
+    dof_lmask = np.zeros(max(1, nv), np.int32)
+    for ti, (b0, bn, _) in enumerate(tree_blocks):
+      for d in range(b0, b0 + bn):
+        dof_tid[d] = ti
+        if bn <= 32:
+          m_val = 0
+          for c in range(1, self.dof_nch):
+            anc = int(self.dof_pad[d, c])
+            if anc < 0:
+              break
+            if b0 <= anc < b0 + bn:
+              m_val |= 1 << (anc - b0)
+          dof_lmask[d] = np.uint32(m_val).view(np.int32)
+    self.dof_treeid = dof_tid
+    self.dof_local_mask = dof_lmask
+
+    all_root_to_tree = {r: ti for ti, (_, _, r) in enumerate(tree_blocks) if r >= 0}
+    body_tid = np.full(max(1, self.nbody), -1, np.int32)
+    body_lmask = np.zeros(max(1, self.nbody), np.int32)
+    if nv > 0:
+      for b in range(1, self.nbody):
+        ti = all_root_to_tree.get(int(self.body_rootid[b]), 0 if len(tree_blocks) == 1 else -1)
+        body_tid[b] = ti
+        if ti >= 0:
+          b0, bn, _ = tree_blocks[ti]
+          if bn <= 32:
+            m_val = 0
+            for k in range(bn):
+              if self.body_isdofancestor[b, b0 + k]:
+                m_val |= 1 << k
+            body_lmask[b] = np.uint32(m_val).view(np.int32)
+    self.body_treeid = body_tid
+    self.body_local_mask = body_lmask
+    self.pair_is_world = (
+      np.asarray(
+        [1 if (int(self.pair_body1[p]) == 0 or int(self.pair_body2[p]) == 0) else 0 for p in range(self.npairc)],
+        np.int32,
+      )
+      if self.npairc > 0
+      else np.zeros(1, np.int32)
+    )
+
+    # ---- per-tree bounding spheres & cross-tree pair ordering for multi-tree broadphase culling
+    self.tree_root = (
+      np.asarray([r for _, _, r in tree_blocks], np.int32) if tree_blocks else np.full(1, -1, np.int32)
+    )
+    tg_lists = [[] for _ in range(max(1, self.ntree_blocks))]
+    geom_tree_map = {}
+    if self.ntree_blocks > 1:
+      for g in range(self.ngeom):
+        b = int(self.geom_bodyid[g])
+        if b > 0 and int(self.geom_type[g]) != int(_GEOM.mjGEOM_PLANE) and float(self.geom_rbound[g]) > 0.0:
+          ti = all_root_to_tree.get(int(self.body_rootid[b]), -1)
+          if ti >= 0 and int(self.tree_root[ti]) > 0:
+            tg_lists[ti].append(g)
+            geom_tree_map[g] = ti
+    tg_ptr = np.zeros(max(1, self.ntree_blocks) + 1, np.int32)
+    tg_idx = []
+    for ti in range(max(1, self.ntree_blocks)):
+      tg_idx.extend(tg_lists[ti])
+      tg_ptr[ti + 1] = len(tg_idx)
+    self.tree_geom_ptr = np.ascontiguousarray(tg_ptr)
+    self.tree_geom_idx = np.asarray(tg_idx, np.int32) if tg_idx else np.zeros(1, np.int32)
+
+    pair_tree12 = np.full(max(1, self.npairc), -1, np.int32)
+    if 1 < self.ntree_blocks <= 8 and (self.broadphase_filter & 2) != 0 and self.npairc > 0:
+      for p in range(self.npairc):
+        t1 = geom_tree_map.get(int(self.pair_g1[p]), -1)
+        t2 = geom_tree_map.get(int(self.pair_g2[p]), -1)
+        if t1 >= 0 and t2 >= 0 and t1 != t2:
+          ta, tb = (t1, t2) if t1 < t2 else (t2, t1)
+          pair_tree12[p] = tb * (tb - 1) // 2 + ta
+    intra_p = [p for p in range(self.npairc) if int(pair_tree12[p]) < 0]
+    cross_p = sorted(
+      [p for p in range(self.npairc) if int(pair_tree12[p]) >= 0],
+      key=lambda p: (int(pair_tree12[p]), p),
+    )
+    self.npair_intra = len(intra_p)
+    self.pair_tree12 = pair_tree12
+    self.pair_order = np.asarray(intra_p + cross_p, np.int32) if self.npairc > 0 else np.zeros(1, np.int32)

@@ -23,7 +23,7 @@ Fused Metal kernels:
 
 4. **Tree solve (`tree=True`)**: when every active constraint row is supported on one root-to-leaf dof chain (ground contacts, the common locomotion case), `H = M + JᵀDJ` stays tree-sparse. The one-thread solve then stores H packed as `(nv, nch)` and factors it with a leaf-first LDLᵀ instead of dense Cholesky. On the 81-dof `n_humanoid`, the factor uses 24.7x fewer flops and is ~4x faster in wall time; the full step drops from ~34-44 to ~16-20 ms at 64-1024 worlds (2.1-2.3x), and from ~111 to ~65 ms at 4,096 worlds (1.7x, K1 collision dominates there). It is opt-in because a contact row coupling two branches (e.g. limb self-collision) is not represented by the tree pattern; the dense solve remains the default.
 
-Supported scope: free, slide, and hinge joints; collision geoms (primitives, plane-convex meshes, and plugin SDFs incl. metric threaded nut/bolt); pyramidal contacts; Euler integrator; joint motor and position actuators.
+Supported scope: free, slide, and hinge joints; collision geoms (plane/sphere/capsule primitives, plane-box, capsule-box, plane-convex meshes, and plugin SDFs incl. metric threaded nut/bolt); pyramidal contacts; Euler integrator; joint motor and position actuators.
 
 Sparse constraint rows: the one-thread-per-world path stores each Jacobian row packed
 by its true support (`J[r * MS + k]` for dof `sup_dofs[meta * MS + k]`, row kind in
@@ -33,7 +33,7 @@ entries instead of the full `nv` (and skip the dense zero-fill). The cooperative
 kernel keeps dense rows: its lane-strided loops are latency-bound, and per-entry dof
 gathers measured slower there than the work they remove.
 
-Supported scope: free, slide, and hinge joints; collision geoms (primitives, plane-convex meshes, and plugin SDFs incl. metric threaded nut/bolt); pyramidal contacts; Euler integrator; joint motor and position actuators.
+Supported scope: free, slide, and hinge joints; collision geoms (plane/sphere/capsule primitives, plane-box, capsule-box, plane-convex meshes, and plugin SDFs incl. metric threaded nut/bolt); pyramidal contacts; Euler integrator; joint motor and position actuators.
 
 Model tables: the fused dyn kernel reads float tables through a per-world buffer
 (`mbf[w * MBS + offset]`, set via `BatchedEngine.set_world_tables`), which is how
@@ -77,6 +77,13 @@ mesh face incident to the deepest vertex whose normal is most anti-aligned with
 the plane normal. Both the Metal kernel and the warp CPU `plane_convex` implement
 this, so engine contacts match vanilla MuJoCo on curved meshes (e.g. the
 microduck's multi-thousand-vertex sole meshes) rather than only on boxes.
+
+Box contacts: `plane-box` (op 7) emits up to four points on the box face most
+anti-aligned with the plane normal, and `capsule-box` / `sphere-box` (ops 8-9)
+find the closest pair by alternating projection and emit one point. This makes
+tabletop box manipulation (the PushT benchmark) runnable without collision
+meshes; plane-box matches warp CPU to float32 noise, while capsule-box is a
+close-but-not-identical manifold (see `benchmarks/pusht`).
 
 ---
 

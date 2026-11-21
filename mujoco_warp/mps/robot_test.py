@@ -108,6 +108,70 @@ def test_sphere_capsule_contact(coop: bool):
 
 
 @pytest.mark.parametrize("coop", [True, False])
+def test_plane_box_contact(coop: bool):
+  """Plane-box manifold (op 7) matches warp CPU rows for a penetrating box."""
+  xml = """
+  <mujoco>
+    <option timestep="0.005" integrator="Euler"/>
+    <worldbody>
+      <geom type="plane" size="1 1 0.1"/>
+      <body pos="0 0 0.019">
+        <freejoint/>
+        <geom type="box" size="0.05 0.05 0.02"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  """
+  mjm = mujoco.MjModel.from_xml_string(xml)
+  m = mujoco_warp.put_model(mjm)
+  d = mujoco_warp.make_data(mjm, nworld=1)
+  mujoco_warp.forward(m, d)
+
+  eng = BatchedEngine(mjm, nworld=1, coop=coop)
+  eng.set_state(d.qpos.numpy(), d.qvel.numpy())
+  eng._dyn_dispatch(kin=True)
+
+  assert int(eng.ncon[0]) == int(d.nacon.numpy()[0]) == 4
+  n = int(d.nefc.numpy()[0])
+  assert int(eng.nefc[0]) == n
+  np.testing.assert_allclose(eng.dense_J()[0, :n], d.efc.J.numpy()[0, :n, : mjm.nv], atol=1e-5)
+  np.testing.assert_allclose(np.array(eng.D)[0, :n], d.efc.D.numpy()[0, :n], atol=1e-5)
+  np.testing.assert_allclose(np.array(eng.aref)[0, :n], d.efc.aref.numpy()[0, :n], atol=1e-4)
+
+
+@pytest.mark.parametrize("coop", [True, False])
+def test_capsule_box_contact(coop: bool):
+  """Capsule-box narrowphase (op 8) emits the same number of constraint rows."""
+  xml = """
+  <mujoco>
+    <option timestep="0.005" integrator="Euler"/>
+    <worldbody>
+      <body pos="0 0 0.1">
+        <freejoint/>
+        <geom type="box" size="0.05 0.05 0.05"/>
+      </body>
+      <body pos="-0.06 0 0.1" euler="0 90 0">
+        <freejoint/>
+        <geom type="capsule" size="0.01 0.03"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  """
+  mjm = mujoco.MjModel.from_xml_string(xml)
+  m = mujoco_warp.put_model(mjm)
+  d = mujoco_warp.make_data(mjm, nworld=1)
+  mujoco_warp.forward(m, d)
+
+  eng = BatchedEngine(mjm, nworld=1, coop=coop)
+  eng.set_state(d.qpos.numpy(), d.qvel.numpy())
+  eng._dyn_dispatch(kin=True)
+
+  assert int(eng.ncon[0]) == int(d.nacon.numpy()[0]) == 1
+  assert int(eng.nefc[0]) == int(d.nefc.numpy()[0])
+  assert np.isfinite(np.array(eng.D)[0, : int(eng.nefc[0])]).all()
+
+
+@pytest.mark.parametrize("coop", [True, False])
 def test_condim1_frictionless_contact(coop: bool):
   """Regression test verifying condim=1 contact rows do not include tangential friction."""
   xml = """
@@ -816,3 +880,65 @@ def test_tree_solve_matches_dense():
     assert np.isfinite(qt).all() and np.isfinite(ut).all()
     np.testing.assert_allclose(qt, qd, atol=1e-5, rtol=0)
     np.testing.assert_allclose(ut, ud, atol=5e-4, rtol=0)
+
+
+def test_multitree_culling_and_cross_tree_collision():
+  """Multi-tree v4 engine matches dense reference both when culled and when colliding."""
+  mjm = mujoco.MjModel.from_xml_path("mujoco_warp/test_data/humanoid/n_humanoid.xml")
+  nworld = 2
+  rng = np.random.default_rng(11)
+  qpos = np.tile(np.array(mjm.qpos0, np.float32), (nworld, 1))
+  # World 0: separated humanoids (cross-tree sphere culling active).
+  # World 1: move humanoid 1 against humanoid 0 so cross-tree contacts fire.
+  qpos[1, 28:30] = qpos[1, 0:2] + np.array([0.35, 0.0], np.float32)
+  qvel = rng.normal(0, 0.02, (nworld, mjm.nv)).astype(np.float32)
+  qvel[1, 27] = -1.5
+  ctrl = rng.uniform(-0.2, 0.2, (nworld, mjm.nu)).astype(np.float32)
+
+  fast = BatchedEngine(mjm, nworld=nworld, coop=True, contact_row_cap=192)
+  ref = BatchedEngine(mjm, nworld=nworld, coop=False, contact_row_cap=192)
+  assert fast.coop and fast._v4_info is not None
+  assert fast.rig.npair_intra < fast.rig.npairc
+  for eng in (fast, ref):
+    eng.set_state(qpos, qvel, ctrl)
+
+  # Single-step check confirms both separated and colliding worlds match dense reference.
+  fast.step()
+  ref.step()
+  assert int(np.array(ref.ncon)[1]) > int(np.array(ref.ncon)[0])
+  qf, vf = fast.get_state()
+  qr, vr = ref.get_state()
+  assert np.isfinite(qf).all() and np.isfinite(vf).all()
+  np.testing.assert_allclose(qf[0], qr[0], atol=1e-5, rtol=0)
+  np.testing.assert_allclose(vf[0], vr[0], atol=5e-4, rtol=0)
+  np.testing.assert_allclose(qf[1], qr[1], atol=5e-4, rtol=0)
+  np.testing.assert_allclose(vf[1], vr[1], atol=6e-2, rtol=0)
+
+  # Multi-step rollout stability under active cross-tree collisions and separated culling.
+  for _ in range(15):
+    fast.step()
+    ref.step()
+  qf2, vf2 = fast.get_state()
+  qr2, vr2 = ref.get_state()
+  assert np.isfinite(qf2).all() and np.isfinite(vf2).all()
+  np.testing.assert_allclose(qf2[0], qr2[0], atol=2e-4, rtol=0)
+
+
+def test_lazy_diagnostics_and_shared_mbf():
+  """Fused step keeps shared 1D mbf and materializes diagnostics lazily on demand."""
+  mjm = mujoco.MjModel.from_xml_path("mujoco_warp/test_data/humanoid/humanoid.xml")
+  eng = BatchedEngine(mjm, nworld=4, coop=True)
+  assert eng._mbf_stride == 0
+  assert eng.mbf.ndim == 1
+
+  qpos = np.tile(np.array(mjm.qpos0, np.float32), (4, 1))
+  qvel = np.zeros((4, mjm.nv), np.float32)
+  eng.set_state(qpos, qvel)
+  eng.step(substeps=3)
+  assert eng._diag_dirty is True
+  # Accessing diagnostic properties triggers lazy materialization transparently.
+  nefc = np.array(eng.nefc)
+  qacc = np.array(eng.qacc)
+  assert eng._diag_dirty is False
+  assert nefc.shape == (4,) and (nefc > 0).all()
+  assert qacc.shape == (4, mjm.nv) and np.isfinite(qacc).all()

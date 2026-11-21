@@ -24,6 +24,9 @@ from .fused import coop_v2_body
 from .fused import dyn_source
 from .fused import solve_source
 from .fused import solve_source_coop
+from .fused import step_source_v3
+from .fused import step_source_v4_pair
+from .fused import v3_tg_bytes
 from .rig import Rig
 
 F = mx.float32
@@ -170,6 +173,30 @@ _INT_TABLES = [
   "pair_polyadr",
   "sup_dofs",
   "sup_num",
+  "body_lvl_ptr",
+  "body_lvl_idx",
+  "body_ch_ptr",
+  "body_ch_idx",
+  "body_anc_ptr",
+  "body_anc_idx",
+  "tree_dof_adr",
+  "tree_dof_num",
+  "pair_cross",
+  "dof_lvl_ptr",
+  "dof_lvl_idx",
+  "body_sub_ptr",
+  "body_sub_idx",
+  "root_ids",
+  "pair_off_tree",
+  "dof_cnum",
+  "dof_h_rowadr",
+  "dof_local_mask",
+  "pair_is_world",
+  "tree_root",
+  "tree_geom_ptr",
+  "tree_geom_idx",
+  "pair_tree12",
+  "pair_order",
 ]
 
 
@@ -469,63 +496,103 @@ class BatchedEngine:
       "pair_gadr": rig.pair_gadr,
       "pair_vertnum": rig.pair_vertnum,
       "pair_usegraph": rig.pair_usegraph,
+      "body_lvl_ptr": rig.body_lvl_ptr,
+      "body_lvl_idx": rig.body_lvl_idx,
+      "body_ch_ptr": rig.body_ch_ptr,
+      "body_ch_idx": rig.body_ch_idx,
+      "body_anc_ptr": rig.body_anc_ptr,
+      "body_anc_idx": rig.body_anc_idx,
+      "tree_dof_adr": rig.tree_dof_adr,
+      "tree_dof_num": rig.tree_dof_num,
+      "pair_cross": rig.pair_cross,
+      "dof_lvl_ptr": rig.dof_lvl_ptr,
+      "dof_lvl_idx": rig.dof_lvl_idx,
+      "body_sub_ptr": rig.body_sub_ptr,
+      "body_sub_idx": rig.body_sub_idx,
+      "root_ids": rig.root_ids,
+      "pair_off_tree": rig.pair_off_tree,
+      "dof_cnum": rig.dof_cnum,
+      "dof_h_rowadr": rig.dof_h_rowadr,
+      "dof_local_mask": rig.dof_local_mask,
+      "pair_is_world": rig.pair_is_world,
+      "tree_root": rig.tree_root,
+      "tree_geom_ptr": rig.tree_geom_ptr,
+      "tree_geom_idx": rig.tree_geom_idx,
+      "pair_tree12": rig.pair_tree12,
+      "pair_order": rig.pair_order,
     }
     mbf_np, self.adr_f = _pack_tables(self._f_sources, _FLOAT_TABLES, np.float32)
     mif_np, self.adr_i = _pack_tables(self._i_sources, _INT_TABLES, np.int32)
     mbs_np, self.adr_s = _pack_tables(self._f_sources_static, _FLOAT_TABLES_STATIC, np.float32)
     self.mbf_base = mbf_np
 
-    # per-world float tables - the fused dyn kernel reads `mbf[w * MBS + adr]`,
-    # so any table (gravity, geom_quat/pos, body_mass, gains, pair friction)
-    # can be set per world via `set_world_tables`
-
+    # Float tables stay shared 1D (`mbf_stride = 0`) across worlds until
+    # `set_world_tables` is called, avoiding multi-hundred-MB DRAM gathers.
     self._t_dyn["MBS"] = int(mbf_np.size)
-    self._mbf_np = np.broadcast_to(mbf_np[None], (nworld, mbf_np.size)).copy()
+    self._mbf_np: np.ndarray | None = None
     self._mbf_dirty = False
-    self.mbf = mx_f32_arr(self._mbf_np)
+    self._mbf_stride = 0
+    self.mbf = mx_f32_arr(mbf_np)
     self.mif = mx_int_arr(mif_np)
 
     # large static tables stay shared across worlds (`mbs`, not replicated per
     # world in `mbf`)
-
     self.mbs = mx_f32_arr(mbs_np)
     self.dof_damping_mx = mx_f32_arr(rig.dof_damping)
     self._solve_opt = mx_f32_arr(np.array([rig.timestep, rig.tolerance, rig.meaninertia, rig.ls_tolerance]))
 
-    # threadgroup memory estimate for the cooperative solve (see fused.solve_source_coop)
-    tg_bytes = (2 * rig.nv * rig.nv + 9 * rig.nv + rig.nq + 6 * rig.rowcap + 3 * threadgroup) * 4
-    # dense cooperative rows: nworld * rowcap * nv floats (the one-thread path packs by support)
-    coop_j_bytes = nworld * rig.rowcap * rig.nv * 4
-    self.coop = bool(
-      coop and not self.tree and nworld <= coop_max_worlds and tg_bytes <= 24 * 1024 and coop_j_bytes <= coop_max_j_bytes
-    )
-    self.threadgroup = int(threadgroup)
-    # sparse (packed) rows feed the single-thread solve; the cooperative solve
-    # keeps dense rows (its lane-strided loops dislike per-entry dof gathers)
-    packed = not self.coop
-    self.packed = packed
-    # the packed mass-matrix layout rides the single-thread solve (its M path is
-    # per-lane in the cooperative solve, where chains save little); requesting it
-    # with `coop` active keeps the dense block
-    # tree mode builds H in the same (nv, nch) chain layout as packed M
-    self.packed_m = bool((self.packed_m and not self.coop) or self.tree)
-    self.m_layout = "packed" if self.packed_m else "dense"
-    # cooperative solve variant: "v1" (row-owned factor) or "v2" (balanced
-    # flat-triangle factor); only meaningful when `coop` is active
+    # cooperative solve variant: "v1" (row-owned factor), "v2" (balanced
+    # flat-triangle factor), or "v3" (fused single-kernel SIMDgroup step).
     explicit_solver = coop_solver is not None or "MUJOCO_WARP_MPS_COOP" in os.environ
     if coop_solver is None:
-      coop_solver = os.environ.get("MUJOCO_WARP_MPS_COOP", "v2" if threadgroup == 32 else "v1")
+      coop_solver = os.environ.get("MUJOCO_WARP_MPS_COOP", "v3" if threadgroup == 32 else "v1")
     coop_solver = str(coop_solver).lower()
-    if coop_solver not in ("v1", "v2"):
-      raise ValueError(f"coop_solver must be 'v1' or 'v2', got {coop_solver!r}")
-    if coop_solver == "v2" and threadgroup != 32:
+    if coop_solver not in ("v1", "v2", "v3"):
+      raise ValueError(f"coop_solver must be 'v1', 'v2', or 'v3', got {coop_solver!r}")
+    if coop_solver in ("v2", "v3") and threadgroup != 32:
       if explicit_solver:
-        raise ValueError(f"coop_solver='v2' requires threadgroup=32, got {threadgroup}")
+        raise ValueError(f"coop_solver={coop_solver!r} requires threadgroup=32, got {threadgroup}")
       coop_solver = "v1"
+
+    self._t_v3 = {
+      **self._t_dyn,
+      **self._t_solve,
+      "NL": rig.nbody_lvl,
+      "NDL": rig.ndof_lvl,
+      "NTREE": rig.ntree_blocks,
+      "MAX_TNV": rig.max_tree_nv,
+      "UTNV": rig.uniform_tree_nv,
+      "MAX_ROOT": rig.max_root_id,
+      "NROOTS": rig.nroots,
+      "ANY_OFF_TREE": rig.any_off_tree,
+      "MAX_PTS": rig.max_pts_per_pair,
+      "MAX_NDIM": rig.max_ndim,
+      "CON_CAP": rig.max_con_cap,
+      "ACT_UNIQ": rig.act_unique_dofs,
+      "NZ_H": rig.nz_tree_h,
+      "NP_INTRA": rig.npair_intra,
+    }
+    tg_v3 = v3_tg_bytes(self._t_v3)
+
+    # threadgroup memory estimate for the legacy two-kernel cooperative solve
+    tg_bytes = (2 * rig.nv * rig.nv + 9 * rig.nv + rig.nq + 6 * rig.rowcap + 3 * threadgroup) * 4
+    coop_j_bytes = nworld * rig.rowcap * rig.nv * 4
+    legacy_coop_ok = bool(tg_bytes <= 24 * 1024 and coop_j_bytes <= coop_max_j_bytes)
+
+    if coop_solver == "v3":
+      self.coop = bool(coop and not self.tree and nworld <= coop_max_worlds and tg_v3 <= 30 * 1024)
+    else:
+      self.coop = bool(coop and not self.tree and nworld <= coop_max_worlds and legacy_coop_ok)
+
+    self.threadgroup = int(threadgroup)
     self.coop_solver = coop_solver if self.coop else "v1"
-    # coop-v2 walks support pairs, so it consumes the per-row meta table; the row
-    # storage itself stays dense (v1 dense-row loops elsewhere are unchanged)
-    self.want_jmeta = packed or self.coop_solver == "v2"
+    self._diag_coop = bool(self.coop and legacy_coop_ok)
+    # sparse (packed) rows feed the single-thread solve (or v3 diagnostics on huge batches/models)
+    packed = not self._diag_coop
+    self.packed = packed
+    self.packed_m = bool((self.packed_m and not self.coop) or self.tree)
+    self.m_layout = "packed" if self.packed_m else "dense"
+    self.want_jmeta = packed or self.coop_solver in ("v2", "v3")
     base_outs = _DYN_BASE_OUTS if self.want_jmeta else _DYN_BASE_OUTS_DENSE
     src, hdr = dyn_source(
       self._t_dyn,
@@ -580,13 +647,13 @@ class BatchedEngine:
       )
     }
     src_s, hdr_s = solve_source(self._t_solve, _solve_adr, packed_m=self.packed_m, tree=self.tree)
-    if self.coop:
+    if self._diag_coop:
       src_s, hdr_s = solve_source_coop(
         self._t_solve,
         {k: self.adr_i[k] for k in ("jnt_type", "jnt_qposadr", "jnt_dofadr")},
         tg=self.threadgroup,
       )
-      if self.coop_solver == "v2":
+      if self.coop_solver in ("v2", "v3"):
         src_s = coop_v2_body(
           src_s,
           self.nv,
@@ -603,6 +670,72 @@ class BatchedEngine:
       header=hdr_s,
     )
 
+    self.step_v3_fn = None
+    self.step_v3_const_fn = None
+    self.step_v4_k1_fn = None
+    self.step_v4_k2_fn = None
+    self._v4_info = None
+    self._v3_template = []
+    if self.coop and self.coop_solver == "v3":
+      src_v3, hdr_v3 = step_source_v3(
+        self._t_v3,
+        self.adr_f,
+        self.adr_i,
+        self.adr_s,
+        rig.ops_present,
+        i_sources=self._i_sources,
+        mbf_np=None,
+      )
+      self.step_v3_fn = mx.fast.metal_kernel(
+        name="mps_step_v3",
+        input_names=["qpos_in", "qvel_in", "ctrl_in", "warm_in", "nworld_buf", "mbf", "mif", "mbs", "solve_opt"],
+        output_names=["qpos_out", "qvel_out", "warm_out"],
+        source=src_v3,
+        header=hdr_v3,
+      )
+      src_v3c, hdr_v3c = step_source_v3(
+        self._t_v3,
+        self.adr_f,
+        self.adr_i,
+        self.adr_s,
+        rig.ops_present,
+        i_sources=self._i_sources,
+        mbf_np=mbf_np,
+      )
+      self.step_v3_const_fn = mx.fast.metal_kernel(
+        name="mps_step_v3_const",
+        input_names=["qpos_in", "qvel_in", "ctrl_in", "warm_in", "nworld_buf", "mbf", "mif", "mbs", "solve_opt"],
+        output_names=["qpos_out", "qvel_out", "warm_out"],
+        source=src_v3c,
+        header=hdr_v3c,
+      )
+      v4 = step_source_v4_pair(
+        self._t_v3,
+        self.adr_f,
+        self.adr_i,
+        self.adr_s,
+        rig.ops_present,
+        self._i_sources,
+        mbf_np,
+      )
+      if v4 is not None:
+        self._v4_info = v4
+        self.step_v4_k1_fn = mx.fast.metal_kernel(
+          name="mps_step_v4_k1",
+          input_names=["qpos_in", "qvel_in", "ctrl_in", "nworld_buf", "mbf", "mif", "mbs", "solve_opt"],
+          output_names=["ws_out"],
+          source=v4["k1_src"],
+          header=v4["k1_hdr"],
+        )
+        self.step_v4_k2_fn = mx.fast.metal_kernel(
+          name="mps_step_v4_k2",
+          input_names=["qpos_in", "qvel_in", "warm_in", "ws_in", "nworld_buf", "mbf", "mif", "solve_opt"],
+          output_names=["qpos_out", "qvel_out", "warm_out"],
+          source=v4["k2_src"],
+          header=v4["k2_hdr"],
+        )
+      self._v3_template = [("NV", rig.nv), ("RC", rig.rowcap)]
+
     self._dyn_template = [(k, self._t_dyn[k]) for k in _DYN_TEMPLATE_KEYS]
     self._solve_template = [(k, self._t_solve[k]) for k in _SOLVE_TEMPLATE_KEYS]
 
@@ -612,7 +745,181 @@ class BatchedEngine:
     self.ctrl = mx.zeros((nworld, rig.nu), dtype=F)
     self.warm = mx.zeros((nworld, rig.nv), dtype=F)
     self._qpos0_mx = mx_f32_arr(np.broadcast_to(rig.qpos0[None], (nworld, rig.nq)))
-    self._nw_buf = mx_int_arr(np.array([nworld], np.int32))
+    self._nw_buf_cache: dict[int, mx.array] = {}
+    self._nw_buf = self._get_nw_buf(1)
+    self._diag_state = None
+    self._diag_dirty = False
+    self._M = None
+    self._smooth = None
+    self._qfrc_bias = None
+    self._J = None
+    self._jmeta = None
+    self._D = None
+    self._aref = None
+    self._fl = None
+    self._nefc = None
+    self._ncon = None
+    self._overflow = None
+    self._qacc = None
+    self._niter = None
+
+  def _get_nw_buf(self, substeps: int = 1) -> mx.array:
+    buf = self._nw_buf_cache.get(substeps)
+    if buf is None:
+      buf = mx_int_arr(np.array([self.nworld, self._mbf_stride, substeps], np.int32))
+      self._nw_buf_cache[substeps] = buf
+    return buf
+
+  # --------------------------------------------------------------- lazy diagnostics
+  def _ensure_diag(self):
+    if not self._diag_dirty or self._diag_state is None:
+      return
+    self._diag_dirty = False
+    qp, qv, ct, wm = self._diag_state
+    self._dyn_dispatch_on(qp, qv, ct, kin=False)
+    nw = self.nworld
+    out = self.solve_fn(
+      inputs=[
+        qp,
+        qv,
+        wm,
+        self._M,
+        self._smooth,
+        self._J,
+        self._D,
+        self._aref,
+        self._fl,
+        self._nefc,
+        self._nw_buf,
+        self.dof_damping_mx,
+        self.mif,
+        self._solve_opt,
+      ]
+      + ([self._jmeta] if self.want_jmeta else []),
+      template=self._solve_template,
+      grid=(nw * self.threadgroup if self._diag_coop else nw, 1, 1),
+      threadgroup=(self.threadgroup if self._diag_coop else 32, 1, 1),
+      output_shapes=[(nw, self.nq), (nw, self.nv), (nw, self.nv), (nw, self.nv), (nw,)],
+      output_dtypes=[F, F, F, F, mx.int32],
+    )
+    self._qacc, self._niter = out[3], out[4]
+
+  @property
+  def M(self):
+    self._ensure_diag()
+    return self._M
+
+  @M.setter
+  def M(self, val):
+    self._M = val
+
+  @property
+  def smooth(self):
+    self._ensure_diag()
+    return self._smooth
+
+  @smooth.setter
+  def smooth(self, val):
+    self._smooth = val
+
+  @property
+  def qfrc_bias(self):
+    self._ensure_diag()
+    return self._qfrc_bias
+
+  @qfrc_bias.setter
+  def qfrc_bias(self, val):
+    self._qfrc_bias = val
+
+  @property
+  def J(self):
+    self._ensure_diag()
+    return self._J
+
+  @J.setter
+  def J(self, val):
+    self._J = val
+
+  @property
+  def jmeta(self):
+    self._ensure_diag()
+    return self._jmeta
+
+  @jmeta.setter
+  def jmeta(self, val):
+    self._jmeta = val
+
+  @property
+  def D(self):
+    self._ensure_diag()
+    return self._D
+
+  @D.setter
+  def D(self, val):
+    self._D = val
+
+  @property
+  def aref(self):
+    self._ensure_diag()
+    return self._aref
+
+  @aref.setter
+  def aref(self, val):
+    self._aref = val
+
+  @property
+  def fl(self):
+    self._ensure_diag()
+    return self._fl
+
+  @fl.setter
+  def fl(self, val):
+    self._fl = val
+
+  @property
+  def nefc(self):
+    self._ensure_diag()
+    return self._nefc
+
+  @nefc.setter
+  def nefc(self, val):
+    self._nefc = val
+
+  @property
+  def ncon(self):
+    self._ensure_diag()
+    return self._ncon
+
+  @ncon.setter
+  def ncon(self, val):
+    self._ncon = val
+
+  @property
+  def overflow(self):
+    self._ensure_diag()
+    return self._overflow
+
+  @overflow.setter
+  def overflow(self, val):
+    self._overflow = val
+
+  @property
+  def qacc(self):
+    self._ensure_diag()
+    return self._qacc
+
+  @qacc.setter
+  def qacc(self, val):
+    self._qacc = val
+
+  @property
+  def niter(self):
+    self._ensure_diag()
+    return self._niter
+
+  @niter.setter
+  def niter(self, val):
+    self._niter = val
 
   # --------------------------------------------------------------- state io
   def set_state(self, qpos, qvel, ctrl=None):
@@ -622,6 +929,7 @@ class BatchedEngine:
     if ctrl is not None:
       self.ctrl = mx_f32_arr(ctrl)
     self.warm = mx.zeros((self.nworld, self.nv), dtype=F)
+    self._diag_dirty = False
 
   def set_ctrl(self, ctrl):
     """NumPy or MLX in: (nworld, nu)."""
@@ -635,6 +943,8 @@ class BatchedEngine:
     that table's trailing shape, laid out one row per world. The next `step`
     uploads the tables once (see `flush_world_tables`).
     """
+    if self._mbf_np is None:
+      self._mbf_np = np.broadcast_to(self.mbf_base[None], (self.nworld, self.mbf_base.size)).copy()
     idx = np.asarray(rows).reshape(-1)
     for name, values in fields.items():
       off = self.adr_f[name]
@@ -647,6 +957,10 @@ class BatchedEngine:
     if self._mbf_dirty:
       self.mbf = mx_f32_arr(self._mbf_np)
       self._mbf_dirty = False
+      if self._mbf_stride == 0:
+        self._mbf_stride = int(self.mbf_base.size)
+        self._nw_buf_cache.clear()
+        self._nw_buf = self._get_nw_buf(1)
 
   def reset_worlds(self, mask, qpos=None, qvel=None, ctrl=None):
     """Selectively resets masked worlds on GPU without host synchronization.
@@ -706,21 +1020,21 @@ class BatchedEngine:
     np.put_along_axis(dense, idx, J, axis=2)
     return dense[:, :, :nv]
 
-  def step_np(self, ctrl=None):
+  def step_np(self, ctrl=None, substeps: int = 1):
     """Optional NumPy ctrl in; NumPy (qpos, qvel) out."""
     if ctrl is not None:
       self.set_ctrl(ctrl)
-    self.step()
+    self.step(substeps=substeps)
     return self.get_state()
 
-  def _dyn_dispatch(self, kin: bool):
+  def _dyn_dispatch_on(self, qpos, qvel, ctrl, kin: bool):
+    self.flush_world_tables()
     nw = self.nworld
     fn = self.dyn_kin_fn if kin else self.dyn_fn
-    # packed rows add a `jmeta` output after J holding each row's kind
     jmeta_shapes = [(nw, self.rowcap)] if self.want_jmeta else []
     jmeta_dtypes = [mx.int32] if self.want_jmeta else []
     dyn_out = fn(
-      inputs=[self.qpos, self.qvel, self.ctrl, self._nw_buf, self.mbf, self.mif, self.mbs],
+      inputs=[qpos, qvel, ctrl, self._nw_buf, self.mbf, self.mif, self.mbs],
       template=self._dyn_template,
       grid=(nw, 1, 1),
       threadgroup=(32, 1, 1),
@@ -755,11 +1069,11 @@ class BatchedEngine:
       ),
       output_dtypes=[F, F, F, F, *jmeta_dtypes, F, F, F, mx.int32, mx.int32, mx.int32] + ([F] * 9 + [mx.int32] if kin else []),
     )
-    self.M, self.smooth, self.qfrc_bias, self.J = dyn_out[:4]
+    self._M, self._smooth, self._qfrc_bias, self._J = dyn_out[:4]
     tail = 5 if self.want_jmeta else 4
     if self.want_jmeta:
-      self.jmeta = dyn_out[4]
-    (self.D, self.aref, self.fl, self.nefc, self.ncon, self.overflow) = dyn_out[tail : tail + 6]
+      self._jmeta = dyn_out[4]
+    (self._D, self._aref, self._fl, self._nefc, self._ncon, self._overflow) = dyn_out[tail : tail + 6]
     tail += 6
     if kin:
       (
@@ -775,42 +1089,109 @@ class BatchedEngine:
         self.pair_conct,
       ) = dyn_out[tail : tail + 10]
 
+  def _dyn_dispatch(self, kin: bool):
+    self._diag_dirty = False
+    self._dyn_dispatch_on(self.qpos, self.qvel, self.ctrl, kin)
+
   # --------------------------------------------------------------- step
-  def step(self, kin: bool = False, ctrl=None):
-    """One simulation step; `kin=True` records validation intermediates."""
+  def step(self, kin: bool = False, ctrl=None, substeps: int = 1):
+    """Advances simulation (`substeps` steps); `kin=True` records validation intermediates."""
     if ctrl is not None:
       self.set_ctrl(ctrl)
-    self.flush_world_tables()
+    if self._mbf_dirty:
+      self.flush_world_tables()
     nw = self.nworld
-    self._dyn_dispatch(kin)
-    out = self.solve_fn(
-      inputs=[
-        self.qpos,
-        self.qvel,
-        self.warm,
-        self.M,
-        self.smooth,
-        self.J,
-        self.D,
-        self.aref,
-        self.fl,
-        self.nefc,
-        self._nw_buf,
-        self.dof_damping_mx,
-        self.mif,
-        self._solve_opt,
-      ]
-      + ([self.jmeta] if self.want_jmeta else []),
-      template=self._solve_template,
-      grid=(nw * self.threadgroup if self.coop else nw, 1, 1),
-      threadgroup=(self.threadgroup if self.coop else 32, 1, 1),
-      output_shapes=[
-        (nw, self.nq),
-        (nw, self.nv),
-        (nw, self.nv),
-        (nw, self.nv),
-        (nw,),
-      ],
-      output_dtypes=[F, F, F, F, mx.int32],
-    )
-    self.qpos, self.qvel, self.warm, self.qacc, self.niter = out
+    if self.step_v3_fn is not None and not kin:
+      use_v4 = (
+        self._v4_info is not None
+        and (nw >= 192 or self.nv > 32)
+        and (self._mbf_stride == 0 or not self._v4_info["has_cmbf"])
+      )
+      if use_v4:
+        wptg1 = self._v4_info["wptg1"]
+        ws_s = self._v4_info["ws_stride"]
+        g1 = (((nw + wptg1 - 1) // wptg1) * 32, 1, 1)
+        g2 = (nw * 32, 1, 1)
+        osh = [(nw, self.nq), (nw, self.nv), (nw, self.nv)]
+        for s_i in range(substeps):
+          if s_i == substeps - 1:
+            self._diag_state = (self.qpos, self.qvel, self.ctrl, self.warm)
+            self._diag_dirty = True
+          (ws_buf,) = self.step_v4_k1_fn(
+            inputs=[self.qpos, self.qvel, self.ctrl, self._nw_buf, self.mbf, self.mif, self.mbs, self._solve_opt],
+            grid=g1,
+            threadgroup=(32, 1, 1),
+            output_shapes=[(nw, ws_s)],
+            output_dtypes=[F],
+          )
+          self.qpos, self.qvel, self.warm = self.step_v4_k2_fn(
+            inputs=[self.qpos, self.qvel, self.warm, ws_buf, self._nw_buf, self.mbf, self.mif, self._solve_opt],
+            grid=g2,
+            threadgroup=(32, 1, 1),
+            output_shapes=osh,
+            output_dtypes=[F, F, F],
+          )
+        return
+
+      v3_fn = self.step_v3_const_fn if (self._mbf_stride == 0 and self.step_v3_const_fn is not None) else self.step_v3_fn
+      if substeps == 1:
+        self._diag_state = (self.qpos, self.qvel, self.ctrl, self.warm)
+        self._diag_dirty = True
+        nw_buf = self._nw_buf
+      else:
+        if substeps > 1:
+          nw_pre = self._get_nw_buf(substeps - 1)
+          self.qpos, self.qvel, self.warm = v3_fn(
+            inputs=[self.qpos, self.qvel, self.ctrl, self.warm, nw_pre, self.mbf, self.mif, self.mbs, self._solve_opt],
+            template=self._v3_template,
+            grid=(nw * 32, 1, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(nw, self.nq), (nw, self.nv), (nw, self.nv)],
+            output_dtypes=[F, F, F],
+          )
+        self._diag_state = (self.qpos, self.qvel, self.ctrl, self.warm)
+        self._diag_dirty = True
+        nw_buf = self._nw_buf
+      self.qpos, self.qvel, self.warm = v3_fn(
+        inputs=[self.qpos, self.qvel, self.ctrl, self.warm, nw_buf, self.mbf, self.mif, self.mbs, self._solve_opt],
+        template=self._v3_template,
+        grid=(nw * 32, 1, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(nw, self.nq), (nw, self.nv), (nw, self.nv)],
+        output_dtypes=[F, F, F],
+      )
+      return
+
+    for _ in range(substeps):
+      self._dyn_dispatch(kin)
+      out = self.solve_fn(
+        inputs=[
+          self.qpos,
+          self.qvel,
+          self.warm,
+          self._M,
+          self._smooth,
+          self._J,
+          self._D,
+          self._aref,
+          self._fl,
+          self._nefc,
+          self._nw_buf,
+          self.dof_damping_mx,
+          self.mif,
+          self._solve_opt,
+        ]
+        + ([self._jmeta] if self.want_jmeta else []),
+        template=self._solve_template,
+        grid=(nw * self.threadgroup if self._diag_coop else nw, 1, 1),
+        threadgroup=(self.threadgroup if self._diag_coop else 32, 1, 1),
+        output_shapes=[
+          (nw, self.nq),
+          (nw, self.nv),
+          (nw, self.nv),
+          (nw, self.nv),
+          (nw,),
+        ],
+        output_dtypes=[F, F, F, F, mx.int32],
+      )
+      self.qpos, self.qvel, self.warm, self._qacc, self._niter = out

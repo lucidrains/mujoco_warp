@@ -106,7 +106,7 @@ def main():
     "--m-layout", default=None, choices=["dense", "packed"], help="mass-matrix layout (default: $MUJOCO_WARP_MPS_M)"
   )
   ap.add_argument(
-    "--coop-solver", default=None, choices=["v1", "v2"], help="cooperative solve variant (default: $MUJOCO_WARP_MPS_COOP)"
+    "--coop-solver", default=None, choices=["v1", "v2", "v3"], help="cooperative solve variant (default: $MUJOCO_WARP_MPS_COOP)"
   )
   ap.add_argument("--tree", action="store_true", help="tree-sparse Hessian solve (one-thread; chain-supported contacts)")
   args = ap.parse_args()

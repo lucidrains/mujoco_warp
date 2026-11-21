@@ -29,6 +29,8 @@ import std/typedthreads
 
 import nimpy
 
+{.push checks: off.}
+
 const
   Satisfied = 0'i32  # types.ConstraintState.SATISFIED
   Quadratic = 1'i32  # types.ConstraintState.QUADRATIC
@@ -39,8 +41,36 @@ const
   AlphaNoiseEps = 8.0'f32 * 1.1920929e-07'f32
   MjMaxVal = 1.0e10'f32
   MjMinMu = 1.0e-5'f32
+  OverflowNeFc = 1'i32  # types.OverflowType.NEFC (1 << 0)
+  OverflowNjmaxNnz = 2'i32  # types.OverflowType.NJMAX_NNZ (1 << 1)
+  OverflowBroadphase = 4'i32  # types.OverflowType.BROADPHASE (1 << 2)
+  OverflowNarrowphase = 8'i32  # types.OverflowType.NARROWPHASE (1 << 3)
   OverflowIterations = 512'i32  # types.OverflowType.ITERATIONS (1 << 9)
   OverflowLsIterations = 1024'i32  # types.OverflowType.LS_ITERATIONS (1 << 10)
+  WorkerSpinIters = 24000
+  MainSpinIters = 64000
+
+when defined(arm64) or defined(aarch64):
+  type
+    Float32x4 {.importc: "float32x4_t", header: "<arm_neon.h>", bycopy.} = object
+    Uint32x4 {.importc: "uint32x4_t", header: "<arm_neon.h>", bycopy.} = object
+
+  proc vld1q_f32(p: ptr float32): Float32x4 {.importc: "vld1q_f32", header: "<arm_neon.h>".}
+  proc vst1q_f32(p: ptr float32, v: Float32x4) {.importc: "vst1q_f32", header: "<arm_neon.h>".}
+  proc vdupq_n_f32(x: float32): Float32x4 {.importc: "vdupq_n_f32", header: "<arm_neon.h>".}
+  proc vaddq_f32(a, b: Float32x4): Float32x4 {.importc: "vaddq_f32", header: "<arm_neon.h>".}
+  proc vsubq_f32(a, b: Float32x4): Float32x4 {.importc: "vsubq_f32", header: "<arm_neon.h>".}
+  proc vmulq_f32(a, b: Float32x4): Float32x4 {.importc: "vmulq_f32", header: "<arm_neon.h>".}
+  proc vcleq_f32(a, b: Float32x4): Uint32x4 {.importc: "vcleq_f32", header: "<arm_neon.h>".}
+  proc vmaxvq_u32(a: Uint32x4): uint32 {.importc: "vmaxvq_u32", header: "<arm_neon.h>".}
+  proc vreinterpretq_u32_f32(a: Float32x4): Uint32x4 {.importc: "vreinterpretq_u32_f32", header: "<arm_neon.h>".}
+  proc vorrq_u32(a, b: Uint32x4): Uint32x4 {.importc: "vorrq_u32", header: "<arm_neon.h>".}
+
+template cpuRelax() =
+  when defined(arm64) or defined(aarch64):
+    {.emit: "__asm__ volatile(\"yield\" ::: \"memory\");".}
+  elif defined(amd64) or defined(i386):
+    {.emit: "__builtin_ia32_pause();".}
 
 type
   Job = proc(arg: pointer, tid, nthreads: int) {.nimcall, gcsafe.}
@@ -50,9 +80,13 @@ type
     work, done: Cond
     job: Job
     arg: pointer
-    nthreads, generation, remaining: int
+    nthreads: int
+    generation: Atomic[int]
+    remaining: Atomic[int]
+    parked: Atomic[int]
+    mainParked: Atomic[int]
     nextTask: Atomic[int]
-    stop: bool
+    stop: Atomic[bool]
 
   Worker = object
     pool: ptr Pool
@@ -81,6 +115,11 @@ proc scratchNoZero(buf: var seq[float32], n: int): ptr UncheckedArray[float32] {
     buf.setLen(n)
   result = cast[ptr UncheckedArray[float32]](addr buf[0])
 
+proc scratchIntNoZero(buf: var seq[int32], n: int): ptr UncheckedArray[int32] {.inline.} =
+  if buf.len < n:
+    buf.setLen(n)
+  result = cast[ptr UncheckedArray[int32]](addr buf[0])
+
 func at(p: ptr UncheckedArray[float32], i: int): ptr UncheckedArray[float32] {.inline.} =
   cast[ptr UncheckedArray[float32]](addr p[i])
 
@@ -88,30 +127,50 @@ proc workerLoop(w: ptr Worker) {.thread.} =
   let p = w.pool
   var seen = 0
   while true:
-    acquire(p.lock)
-    while p.generation == seen and not p.stop:
-      wait(p.work, p.lock)
-    if p.stop:
-      release(p.lock)
+    var g = p.generation.load(moAcquire)
+    if g == seen:
+      var spins = 0
+      while spins < WorkerSpinIters:
+        cpuRelax()
+        g = p.generation.load(moAcquire)
+        if g != seen:
+          break
+        inc spins
+      if g == seen:
+        discard p.parked.fetchAdd(1, moSequentiallyConsistent)
+        acquire(p.lock)
+        while p.generation.load(moSequentiallyConsistent) == seen and not p.stop.load(moAcquire):
+          wait(p.work, p.lock)
+        discard p.parked.fetchSub(1, moSequentiallyConsistent)
+        let stopped = p.stop.load(moAcquire)
+        g = p.generation.load(moAcquire)
+        release(p.lock)
+        if stopped:
+          return
+    if p.stop.load(moAcquire):
       return
-    seen = p.generation
+    seen = g
     let (job, arg, nthreads) = (p.job, p.arg, p.nthreads)
-    release(p.lock)
 
     job(arg, w.tid, nthreads)
 
-    acquire(p.lock)
-    dec p.remaining
-    if p.remaining == 0:
-      signal(p.done)
-    release(p.lock)
+    if p.remaining.fetchSub(1, moSequentiallyConsistent) == 1:
+      if p.mainParked.load(moSequentiallyConsistent) != 0:
+        acquire(p.lock)
+        signal(p.done)
+        release(p.lock)
 
 proc initPool() =
   pool = create(Pool)
   initLock(pool.lock)
   initCond(pool.work)
   initCond(pool.done)
+  pool.generation.store(0, moRelaxed)
+  pool.remaining.store(0, moRelaxed)
+  pool.parked.store(0, moRelaxed)
+  pool.mainParked.store(0, moRelaxed)
   pool.nextTask.store(0, moRelaxed)
+  pool.stop.store(false, moRelaxed)
   numThreads = max(1, min(MaxPoolThreads, countProcessors()))
   # MUJOCO_WARP_NIM_THREADS caps the pool (debugging/testing); default = all cores
   let envThreads = getEnv("MUJOCO_WARP_NIM_THREADS")
@@ -122,11 +181,12 @@ proc initPool() =
         numThreads = min(MaxPoolThreads, n)
     except ValueError:
       discard
-  workers.setLen(numThreads)
-  threads.setLen(numThreads)  # POSIX createThread passes `addr`, so the handles must outlive the workers
-  for tid in 0 ..< numThreads:
-    workers[tid] = Worker(pool: pool, tid: tid)
-    createThread(threads[tid], workerLoop, addr workers[tid])
+  let nBg = max(0, numThreads - 1)
+  workers.setLen(nBg)
+  threads.setLen(nBg)  # POSIX createThread passes `addr`, so the handles must outlive the workers
+  for idx in 0 ..< nBg:
+    workers[idx] = Worker(pool: pool, tid: idx + 1)
+    createThread(threads[idx], workerLoop, addr workers[idx])
 
 proc runJob(job: Job, arg: pointer, nTasks = MaxPoolThreads) =
   if nTasks <= 0:
@@ -137,49 +197,238 @@ proc runJob(job: Job, arg: pointer, nTasks = MaxPoolThreads) =
     pool.nextTask.store(0, moRelaxed)
     job(arg, 0, 1)
     return
-  acquire(pool.lock)
+  let nActive = min(numThreads, nTasks)
+  if nActive <= 1:
+    pool.nextTask.store(0, moRelaxed)
+    job(arg, 0, 1)
+    return
+  let nBg = numThreads - 1
   pool.job = job
   pool.arg = arg
   pool.nthreads = numThreads
-  pool.remaining = numThreads
   pool.nextTask.store(0, moRelaxed)
-  inc pool.generation
-  broadcast(pool.work)
-  while pool.remaining > 0:
-    wait(pool.done, pool.lock)
-  release(pool.lock)
+  pool.remaining.store(nBg, moRelaxed)
+  discard pool.generation.fetchAdd(1, moSequentiallyConsistent)
+  if pool.parked.load(moSequentiallyConsistent) > 0:
+    acquire(pool.lock)
+    broadcast(pool.work)
+    release(pool.lock)
 
-func choleskyFactorize(a: ptr UncheckedArray[float32], n, stride: int) {.inline.} =
-  ## In-place upper Cholesky factorization A = UᵀU using row-oriented unit-stride inner loops.
-  ## Row pointers are hoisted: with a single float pointer gcc must assume the two rows
-  ## alias and cannot keep them in registers (~40% of the factorization).
+  job(arg, 0, numThreads)
+
+  var spins = 0
+  while pool.remaining.load(moAcquire) > 0:
+    if spins < MainSpinIters:
+      cpuRelax()
+      inc spins
+    else:
+      discard pool.mainParked.fetchAdd(1, moSequentiallyConsistent)
+      acquire(pool.lock)
+      while pool.remaining.load(moSequentiallyConsistent) > 0:
+        wait(pool.done, pool.lock)
+      discard pool.mainParked.fetchSub(1, moSequentiallyConsistent)
+      release(pool.lock)
+      break
+
+func choleskyFactorizeEnv(
+  a: ptr UncheckedArray[float32], n, stride: int, rowEndOut: ptr UncheckedArray[int32]
+) {.inline.} =
+  ## Register-blocked upper Cholesky A = UᵀU with exact [firstRow..i] x [i..rowEnd] envelope.
+  var firstRow {.noinit.}: array[512, int32]
+  if n <= 512:
+    for i in 0 ..< n:
+      firstRow[i] = int32(i)
+      rowEndOut[i] = int32(i + 1)
+    for i in 0 ..< n:
+      let pi = cast[ptr UncheckedArray[float32]](addr a[i * stride])
+      var maxJ = i + 1
+      for j in (i + 1) ..< n:
+        if pi[j] != 0.0'f32:
+          maxJ = j + 1
+          if int32(i) < firstRow[j]:
+            firstRow[j] = int32(i)
+      rowEndOut[i] = int32(maxJ)
+
+    for i in 0 ..< n:
+      let pi = cast[ptr UncheckedArray[float32]](addr a[i * stride])
+      let kStart = int(firstRow[i])
+      var endI = int(rowEndOut[i])
+      for k in kStart ..< i:
+        if a[k * stride + i] != 0.0'f32:
+          let ek = int(rowEndOut[k])
+          if ek > endI:
+            endI = ek
+      rowEndOut[i] = int32(endI)
+
+      when defined(arm64) or defined(aarch64):
+        var sBase = i
+        while sBase < endI:
+          let sLen = min(32, endI - sBase)
+          let nVec = sLen shr 2
+          let rem = sLen and 3
+          let tOff = sBase + (nVec shl 2)
+          var r0, r1, r2, r3, r4, r5, r6, r7 {.noinit.}: Float32x4
+          var s0, s1, s2 = 0.0'f32
+          if nVec > 0: r0 = vld1q_f32(addr pi[sBase])
+          if nVec > 1: r1 = vld1q_f32(addr pi[sBase + 4])
+          if nVec > 2: r2 = vld1q_f32(addr pi[sBase + 8])
+          if nVec > 3: r3 = vld1q_f32(addr pi[sBase + 12])
+          if nVec > 4: r4 = vld1q_f32(addr pi[sBase + 16])
+          if nVec > 5: r5 = vld1q_f32(addr pi[sBase + 20])
+          if nVec > 6: r6 = vld1q_f32(addr pi[sBase + 24])
+          if nVec > 7: r7 = vld1q_f32(addr pi[sBase + 28])
+          if rem > 0: s0 = pi[tOff]
+          if rem > 1: s1 = pi[tOff + 1]
+          if rem > 2: s2 = pi[tOff + 2]
+
+          for k in kStart ..< i:
+            let pk = cast[ptr UncheckedArray[float32]](addr a[k * stride])
+            let uki = pk[i]
+            if uki == 0.0'f32 or int(rowEndOut[k]) <= sBase:
+              continue
+            let ukiVec = vdupq_n_f32(uki)
+            if nVec > 0: r0 = vsubq_f32(r0, vmulq_f32(ukiVec, vld1q_f32(addr pk[sBase])))
+            if nVec > 1: r1 = vsubq_f32(r1, vmulq_f32(ukiVec, vld1q_f32(addr pk[sBase + 4])))
+            if nVec > 2: r2 = vsubq_f32(r2, vmulq_f32(ukiVec, vld1q_f32(addr pk[sBase + 8])))
+            if nVec > 3: r3 = vsubq_f32(r3, vmulq_f32(ukiVec, vld1q_f32(addr pk[sBase + 12])))
+            if nVec > 4: r4 = vsubq_f32(r4, vmulq_f32(ukiVec, vld1q_f32(addr pk[sBase + 16])))
+            if nVec > 5: r5 = vsubq_f32(r5, vmulq_f32(ukiVec, vld1q_f32(addr pk[sBase + 20])))
+            if nVec > 6: r6 = vsubq_f32(r6, vmulq_f32(ukiVec, vld1q_f32(addr pk[sBase + 24])))
+            if nVec > 7: r7 = vsubq_f32(r7, vmulq_f32(ukiVec, vld1q_f32(addr pk[sBase + 28])))
+            if rem > 0: s0 = s0 - uki * pk[tOff]
+            if rem > 1: s1 = s1 - uki * pk[tOff + 1]
+            if rem > 2: s2 = s2 - uki * pk[tOff + 2]
+
+          if nVec > 0: vst1q_f32(addr pi[sBase], r0)
+          if nVec > 1: vst1q_f32(addr pi[sBase + 4], r1)
+          if nVec > 2: vst1q_f32(addr pi[sBase + 8], r2)
+          if nVec > 3: vst1q_f32(addr pi[sBase + 12], r3)
+          if nVec > 4: vst1q_f32(addr pi[sBase + 16], r4)
+          if nVec > 5: vst1q_f32(addr pi[sBase + 20], r5)
+          if nVec > 6: vst1q_f32(addr pi[sBase + 24], r6)
+          if nVec > 7: vst1q_f32(addr pi[sBase + 28], r7)
+          if rem > 0: pi[tOff] = s0
+          if rem > 1: pi[tOff + 1] = s1
+          if rem > 2: pi[tOff + 2] = s2
+          sBase += 32
+      else:
+        for k in kStart ..< i:
+          let pk = cast[ptr UncheckedArray[float32]](addr a[k * stride])
+          let uki = pk[i]
+          if uki == 0.0'f32:
+            continue
+          let lim = min(endI, int(rowEndOut[k]))
+          for j in i ..< lim:
+            pi[j] = pi[j] - uki * pk[j]
+
+      let uii = sqrt(pi[i])
+      pi[i] = uii
+      let inv = 1.0'f32 / uii
+      var j = i + 1
+      when defined(arm64) or defined(aarch64):
+        let invVec = vdupq_n_f32(inv)
+        while j + 4 <= endI:
+          vst1q_f32(addr pi[j], vmulq_f32(vld1q_f32(addr pi[j]), invVec))
+          j += 4
+      while j < endI:
+        pi[j] = pi[j] * inv
+        inc j
+    return
+
   for i in 0 ..< n:
     let pi = cast[ptr UncheckedArray[float32]](addr a[i * stride])
     for k in 0 ..< i:
       let pk = cast[ptr UncheckedArray[float32]](addr a[k * stride])
       let uki = pk[i]
-      for j in i ..< n:
+      if uki == 0.0'f32:
+        continue
+      var j = i
+      when defined(arm64) or defined(aarch64):
+        let ukiVec = vdupq_n_f32(uki)
+        while j + 4 <= n:
+          let piv = vld1q_f32(addr pi[j])
+          let pkv = vld1q_f32(addr pk[j])
+          vst1q_f32(addr pi[j], vsubq_f32(piv, vmulq_f32(ukiVec, pkv)))
+          j += 4
+      while j < n:
         pi[j] = pi[j] - uki * pk[j]
+        inc j
     let uii = sqrt(pi[i])
     pi[i] = uii
     let inv = 1.0'f32 / uii
-    for j in (i + 1) ..< n:
+    var j = i + 1
+    when defined(arm64) or defined(aarch64):
+      let invVec = vdupq_n_f32(inv)
+      while j + 4 <= n:
+        vst1q_f32(addr pi[j], vmulq_f32(vld1q_f32(addr pi[j]), invVec))
+        j += 4
+    while j < n:
       pi[j] = pi[j] * inv
+      inc j
 
-func choleskySolve(a: ptr UncheckedArray[float32], n, stride: int, x: ptr UncheckedArray[float32]) {.inline.} =
-  ## In-place solve UᵀUx = b for upper triangular U using unit-stride inner loops.
+func choleskyFactorize(a: ptr UncheckedArray[float32], n, stride: int) {.inline.} =
+  var rowEndTmp {.noinit.}: array[512, int32]
+  choleskyFactorizeEnv(a, n, stride, cast[ptr UncheckedArray[int32]](addr rowEndTmp[0]))
+
+func choleskySolveEnv(
+  a: ptr UncheckedArray[float32], n, stride: int, x: ptr UncheckedArray[float32],
+  rowEnd: ptr UncheckedArray[int32],
+) {.inline.} =
+  ## In-place solve UᵀUx = b exploiting rowEnd envelope with 4-wide NEON forward pass.
+  if n <= 512 and rowEnd != nil:
+    for k in 0 ..< n:
+      let pk = cast[ptr UncheckedArray[float32]](addr a[k * stride])
+      let xk = x[k] / pk[k]
+      x[k] = xk
+      if xk == 0.0'f32:
+        continue
+      let endK = int(rowEnd[k])
+      var i = k + 1
+      when defined(arm64) or defined(aarch64):
+        let xkVec = vdupq_n_f32(xk)
+        while i + 4 <= endK:
+          let xv = vld1q_f32(addr x[i])
+          let pkv = vld1q_f32(addr pk[i])
+          vst1q_f32(addr x[i], vsubq_f32(xv, vmulq_f32(pkv, xkVec)))
+          i += 4
+      while i < endK:
+        x[i] = x[i] - pk[i] * xk
+        inc i
+    for i in countdown(n - 1, 0):
+      let pi = cast[ptr UncheckedArray[float32]](addr a[i * stride])
+      let endI = int(rowEnd[i])
+      var s = x[i]
+      for k in (i + 1) ..< endI:
+        s -= pi[k] * x[k]
+      x[i] = s / pi[i]
+    return
+
   for k in 0 ..< n:
     let pk = cast[ptr UncheckedArray[float32]](addr a[k * stride])
     let xk = x[k] / pk[k]
     x[k] = xk
-    for i in (k + 1) ..< n:
+    if xk == 0.0'f32:
+      continue
+    var i = k + 1
+    when defined(arm64) or defined(aarch64):
+      let xkVec = vdupq_n_f32(xk)
+      while i + 4 <= n:
+        let xv = vld1q_f32(addr x[i])
+        let pkv = vld1q_f32(addr pk[i])
+        vst1q_f32(addr x[i], vsubq_f32(xv, vmulq_f32(pkv, xkVec)))
+        i += 4
+    while i < n:
       x[i] = x[i] - pk[i] * xk
+      inc i
   for i in countdown(n - 1, 0):
-    let iRow = i * stride
+    let pi = cast[ptr UncheckedArray[float32]](addr a[i * stride])
     var s = x[i]
     for k in (i + 1) ..< n:
-      s -= a[iRow + k] * x[k]
-    x[i] = s / a[iRow + i]
+      s -= pi[k] * x[k]
+    x[i] = s / pi[i]
+
+func choleskySolve(a: ptr UncheckedArray[float32], n, stride: int, x: ptr UncheckedArray[float32]) {.inline.} =
+  choleskySolveEnv(a, n, stride, x, nil)
 
 # Tree LDLᵀ for the upper-triangle H layout used by the Newton worker:
 # H = U D Uᵀ, U[i, d] lives at a[i * stride + d] for ancestor i.
@@ -1027,6 +1276,303 @@ func evalPyramidalRow(efcid, ne, nenf: int, jaref, d, f: float32): (float32, int
     else:
       (-d * jaref, Quadratic)
 
+var solverFltBuf {.threadvar.}: seq[float32]
+var solverIntBuf {.threadvar.}: seq[int32]
+
+proc linesearchPyramidalLocal(
+  w, ne, nf, nefc, nv, lsIterations: int,
+  nTol, nLsTol, nMeaninertia, qfrcSmoothStride, qaccStride, maStride: int,
+  incremental, gaussAtEnd: bool,
+  optTolerance, optLsTolerance, statMeaninertia: ptr UncheckedArray[float32],
+  qfrcSmooth, efcD, efcFrictionloss: ptr UncheckedArray[float32],
+  efcOff: int,
+  jaref, search, mv, jv: ptr UncheckedArray[float32],
+  searchDot: float32,
+  qacc, efcMa: ptr UncheckedArray[float32],
+  overflow: ptr UncheckedArray[int32],
+  improvementOut, alphaOut: var float32,
+  lsExhaustedOut: var bool,
+) {.inline.} =
+  let sMean = statMeaninertia[w mod nMeaninertia]
+  let tolerance = optTolerance[w mod nTol]
+  let lsTolerance = optLsTolerance[w mod nLsTol]
+  let snorm = sqrt(searchDot)
+  let scale = sMean * float32(nv)
+  let gtol = max(tolerance * lsTolerance * snorm * scale, 1.0e-6'f32)
+  let maOff = w * maStride
+  let qsOff = w * qfrcSmoothStride
+  let qaOff = w * qaccStride
+
+  var gauss1 = 0.0'f32
+  var gauss2 = 0.0'f32
+  for i in 0 ..< nv:
+    let s = search[i]
+    gauss1 += s * (efcMa[maOff + i] - qfrcSmooth[qsOff + i])
+    gauss2 += 0.5'f32 * s * mv[i]
+
+  for efcid in 0 ..< ne:
+    let jvVal = jv[efcid]
+    let jvD = jvVal * efcD[efcOff + efcid]
+    gauss1 += jvD * jaref[efcid]
+    gauss2 += 0.5'f32 * jvVal * jvD
+
+  var rows0 = 0.0'f32
+  var rows1 = 0.0'f32
+  var rows2 = 0.0'f32
+  let nenf = min(ne + nf, nefc)
+  for efcid in ne ..< nenf:
+    let d = efcD[efcOff + efcid]
+    let f = efcFrictionloss[efcOff + efcid]
+    let jr = jaref[efcid]
+    let jvVal = jv[efcid]
+    let rf = safeDiv(f, d)
+    let pt = evalFrictionlossPt(jr, f, rf, jvVal, d)
+    rows0 += pt[0]
+    rows1 += pt[1]
+    rows2 += pt[2]
+
+  for efcid in nenf ..< nefc:
+    let jr = jaref[efcid]
+    if jr < 0.0'f32:
+      let d = efcD[efcOff + efcid]
+      let jvVal = jv[efcid]
+      let jvD = jvVal * d
+      rows0 += 0.5'f32 * d * jr * jr
+      rows1 += jvD * jr
+      rows2 += jvVal * jvD
+
+  let p01 = gauss1 + rows1
+  let p02 = 2.0'f32 * gauss2 + rows2
+  let p0Delta: Vec3f = [0.0'f32, p01, p02]
+
+  let q1Abs = sqrt(2.0'f32 * max(rows0, 0.0'f32) * max(rows2, 0.0'f32)) + abs(gauss1)
+  let gtolAccept = max(gtol, AlphaNoiseEps * q1Abs)
+  let noiseFloor =
+    if incremental:
+      AlphaNoiseEps * max(1.0'f32, safeDiv(q1Abs, p02))
+    else:
+      0.0'f32
+
+  let loAlphaIn = -safeDiv(p01, p02)
+  let gLo0 =
+    if gaussAtEnd:
+      loAlphaIn * (loAlphaIn * gauss2) + loAlphaIn * gauss1 + 0.0'f32
+    else:
+      loAlphaIn * (loAlphaIn * gauss2 + gauss1)
+  let gLo1 = 2.0'f32 * (loAlphaIn * gauss2) + gauss1
+  let gLo2 = 2.0'f32 * gauss2
+  var loIn0 = if gaussAtEnd: 0.0'f32 else: gLo0
+  var loIn1 = if gaussAtEnd: 0.0'f32 else: gLo1
+  var loIn2 = if gaussAtEnd: 0.0'f32 else: gLo2
+
+  for efcid in ne ..< nenf:
+    let d = efcD[efcOff + efcid]
+    let f = efcFrictionloss[efcOff + efcid]
+    let jr = jaref[efcid]
+    let jvVal = jv[efcid]
+    let rf = safeDiv(f, d)
+    let x = jr + loAlphaIn * jvVal
+    let pt = evalFrictionlossPt(x, f, rf, jvVal, d)
+    let c0 = evalFrictionlossCost(jr, f, rf, d)
+    loIn0 += pt[0] - c0
+    loIn1 += pt[1]
+    loIn2 += pt[2]
+
+  for efcid in nenf ..< nefc:
+    let d = efcD[efcOff + efcid]
+    let jr = jaref[efcid]
+    let jvVal = jv[efcid]
+    let x = jr + loAlphaIn * jvVal
+    let quad0 = 0.5'f32 * d * jr * jr
+    let cost0 = if jr < 0.0'f32: quad0 else: 0.0'f32
+    if x < 0.0'f32:
+      let offset = quad0 - cost0
+      let jvD = jvVal * d
+      let hess = jvVal * jvD
+      let alphaH = loAlphaIn * hess
+      loIn0 += loAlphaIn * (jvD * jr + 0.5'f32 * alphaH) + offset
+      loIn1 += jvD * jr + alphaH
+      loIn2 += hess
+    else:
+      loIn0 -= cost0
+
+  if gaussAtEnd:
+    loIn0 = gLo0 + loIn0
+    loIn1 = gLo1 + loIn1
+    loIn2 = gLo2 + loIn2
+
+  let loIn: Vec3f = [loIn0, loIn1, loIn2]
+  let initialConverged = abs(loIn[1]) < gtolAccept and loIn[0] < 0.0'f32
+  var lsConverged = initialConverged
+  var alphaVal = 0.0'f32
+  var improvementVal = 0.0'f32
+
+  if not initialConverged:
+    let loLess = loIn[1] < p01
+    var lo = if loLess: loIn else: p0Delta
+    var loAlpha = if loLess: loAlphaIn else: 0.0'f32
+    var hi = if loLess: p0Delta else: loIn
+    var hiAlpha = if loLess: 0.0'f32 else: loAlphaIn
+
+    for iter in 0 ..< lsIterations:
+      let loNextAlpha = loAlpha - safeDiv(lo[1], lo[2])
+      let hiNextAlpha = hiAlpha - safeDiv(hi[1], hi[2])
+      let midAlpha = 0.5'f32 * (loAlpha + hiAlpha)
+
+      let gHess = 2.0'f32 * gauss2
+      let loAq2 = loNextAlpha * gauss2
+      let hiAq2 = hiNextAlpha * gauss2
+      let midAq2 = midAlpha * gauss2
+      let gLoNext: Vec3f = [loNextAlpha * loAq2 + loNextAlpha * gauss1, 2.0'f32 * loAq2 + gauss1, gHess]
+      let gHiNext: Vec3f = [hiNextAlpha * hiAq2 + hiNextAlpha * gauss1, 2.0'f32 * hiAq2 + gauss1, gHess]
+      let gMid: Vec3f = [midAlpha * midAq2 + midAlpha * gauss1, 2.0'f32 * midAq2 + gauss1, gHess]
+      var loNext: Vec3f = if gaussAtEnd: [0.0'f32, 0.0'f32, 0.0'f32] else: gLoNext
+      var hiNext: Vec3f = if gaussAtEnd: [0.0'f32, 0.0'f32, 0.0'f32] else: gHiNext
+      var mid: Vec3f = if gaussAtEnd: [0.0'f32, 0.0'f32, 0.0'f32] else: gMid
+
+      for efcid in ne ..< nenf:
+        let d = efcD[efcOff + efcid]
+        let f = efcFrictionloss[efcOff + efcid]
+        let jr = jaref[efcid]
+        let jvVal = jv[efcid]
+        let rf = safeDiv(f, d)
+        let c0 = evalFrictionlossCost(jr, f, rf, d)
+        let pLo = evalFrictionlossPt(jr + loNextAlpha * jvVal, f, rf, jvVal, d)
+        let pHi = evalFrictionlossPt(jr + hiNextAlpha * jvVal, f, rf, jvVal, d)
+        let pMid = evalFrictionlossPt(jr + midAlpha * jvVal, f, rf, jvVal, d)
+        loNext[0] += pLo[0] - c0
+        loNext[1] += pLo[1]
+        loNext[2] += pLo[2]
+        hiNext[0] += pHi[0] - c0
+        hiNext[1] += pHi[1]
+        hiNext[2] += pHi[2]
+        mid[0] += pMid[0] - c0
+        mid[1] += pMid[1]
+        mid[2] += pMid[2]
+
+      for efcid in nenf ..< nefc:
+        let d = efcD[efcOff + efcid]
+        let jr = jaref[efcid]
+        let jvVal = jv[efcid]
+        let xLo = jr + loNextAlpha * jvVal
+        let xHi = jr + hiNextAlpha * jvVal
+        let xMid = jr + midAlpha * jvVal
+        let quad0 = 0.5'f32 * d * jr * jr
+        let cost0 = if jr < 0.0'f32: quad0 else: 0.0'f32
+        let offset = quad0 - cost0
+        let jvD = jvVal * d
+        let grad0 = jvD * jr
+        let hess = jvVal * jvD
+        if xLo < 0.0'f32:
+          let ah = loNextAlpha * hess
+          loNext[0] += loNextAlpha * (grad0 + 0.5'f32 * ah) + offset
+          loNext[1] += grad0 + ah
+          loNext[2] += hess
+        else:
+          loNext[0] -= cost0
+        if xHi < 0.0'f32:
+          let ah = hiNextAlpha * hess
+          hiNext[0] += hiNextAlpha * (grad0 + 0.5'f32 * ah) + offset
+          hiNext[1] += grad0 + ah
+          hiNext[2] += hess
+        else:
+          hiNext[0] -= cost0
+        if xMid < 0.0'f32:
+          let ah = midAlpha * hess
+          mid[0] += midAlpha * (grad0 + 0.5'f32 * ah) + offset
+          mid[1] += grad0 + ah
+          mid[2] += hess
+        else:
+          mid[0] -= cost0
+
+      if gaussAtEnd:
+        loNext = [gLoNext[0] + loNext[0], gLoNext[1] + loNext[1], gLoNext[2] + loNext[2]]
+        hiNext = [gHiNext[0] + hiNext[0], gHiNext[1] + hiNext[1], gHiNext[2] + hiNext[2]]
+        mid = [gMid[0] + mid[0], gMid[1] + mid[1], gMid[2] + mid[2]]
+
+      let convLo = abs(loNext[1]) < gtolAccept and loNext[0] < 0.0'f32
+      let convHi = abs(hiNext[1]) < gtolAccept and hiNext[0] < 0.0'f32
+      let convMid = abs(mid[1]) < gtolAccept and mid[0] < 0.0'f32
+      let converged = convLo or convHi or convMid
+      var swapLo = false
+      var swapHi = false
+      if converged:
+        var convPt: Vec3f = [MjMaxVal, 0.0'f32, 0.0'f32]
+        var convAlpha = 0.0'f32
+        if convLo and loNext[0] < convPt[0]:
+          convPt = loNext
+          convAlpha = loNextAlpha
+        if convHi and hiNext[0] < convPt[0]:
+          convPt = hiNext
+          convAlpha = hiNextAlpha
+        if convMid and mid[0] < convPt[0]:
+          convPt = mid
+          convAlpha = midAlpha
+        lo = convPt
+        loAlpha = convAlpha
+        hi = convPt
+        hiAlpha = convAlpha
+      else:
+        let swapLoLoNext = inBracket(lo, loNext)
+        if swapLoLoNext:
+          lo = loNext
+          loAlpha = loNextAlpha
+        let swapLoMid = inBracket(lo, mid)
+        if swapLoMid:
+          lo = mid
+          loAlpha = midAlpha
+        let swapLoHiNext = inBracket(lo, hiNext)
+        if swapLoHiNext:
+          lo = hiNext
+          loAlpha = hiNextAlpha
+        swapLo = swapLoLoNext or swapLoMid or swapLoHiNext
+
+        let swapHiHiNext = inBracket(hi, hiNext) or (hi[1] < 0.0'f32 and hiNext[1] > 0.0'f32)
+        if swapHiHiNext:
+          hi = hiNext
+          hiAlpha = hiNextAlpha
+        let swapHiMid = inBracket(hi, mid)
+        if swapHiMid:
+          hi = mid
+          hiAlpha = midAlpha
+        let swapHiLoNext = inBracket(hi, loNext)
+        if swapHiLoNext:
+          hi = loNext
+          hiAlpha = loNextAlpha
+        swapHi = swapHiHiNext or swapHiMid or swapHiLoNext
+
+      let lsDone =
+        converged or
+        (not swapLo and not swapHi) or
+        (lo[0] < 0.0'f32 and lo[1] < 0.0'f32 and lo[1] > -gtol) or
+        (hi[0] < 0.0'f32 and hi[1] > 0.0'f32 and hi[1] < gtol)
+
+      let improved = lo[0] < 0.0'f32 or hi[0] < 0.0'f32
+      if improved:
+        let loBetter = lo[0] < hi[0]
+        alphaVal = if loBetter: loAlpha else: hiAlpha
+        improvementVal = -(if loBetter: lo[0] else: hi[0])
+
+      if lsDone:
+        lsConverged = true
+        break
+  else:
+    alphaVal = loAlphaIn
+    improvementVal = -loIn[0]
+
+  for i in 0 ..< nv:
+    qacc[qaOff + i] += alphaVal * search[i]
+    efcMa[maOff + i] += alphaVal * mv[i]
+
+  for efcid in 0 ..< nefc:
+    jaref[efcid] += alphaVal * jv[efcid]
+
+  improvementOut = improvementVal
+  alphaOut = alphaVal
+  lsExhaustedOut = if incremental: abs(alphaVal) < noiseFloor else: false
+  if not lsConverged:
+    overflow[w] = overflow[w] or OverflowLsIterations
+
 proc newtonSolveWorker(arg: pointer, tid, nthreads: int) {.nimcall, gcsafe.} =
   let a = cast[ptr NewtonSolveArgs](arg)
   let nv = a.nv
@@ -1035,6 +1581,16 @@ proc newtonSolveWorker(arg: pointer, tid, nthreads: int) {.nimcall, gcsafe.} =
   let hScratch = scratchNoZero(hCopyBuf, 2 * nv * nvPad)
   let hLocal = hScratch
   let factorPtr = cast[ptr UncheckedArray[float32]](addr hScratch[nv * nvPad])
+  let fltLocal = scratchNoZero(solverFltBuf, 2 * njmax + 3 * nv)
+  let jarefL = fltLocal
+  let jvL = at(fltLocal, njmax)
+  let searchL = at(fltLocal, 2 * njmax)
+  let mvL = at(fltLocal, 2 * njmax + nv)
+  let gradL = at(fltLocal, 2 * njmax + 2 * nv)
+  let intLocal = scratchIntNoZero(solverIntBuf, njmax + njmax + njmax * max(1, nv))
+  let quadChangedL = intLocal
+  let rowNnzL = cast[ptr UncheckedArray[int32]](addr intLocal[njmax])
+  let rowColsL = cast[ptr UncheckedArray[int32]](addr intLocal[2 * njmax])
 
   while true:
     let w = claimTask()
@@ -1059,9 +1615,6 @@ proc newtonSolveWorker(arg: pointer, tid, nthreads: int) {.nimcall, gcsafe.} =
     let mOff = w * a.nC
     let efcOff = w * njmax
     var jWorldOff = w * njmax * nvPad
-    let gradOff = w * nvPad
-    let sOff = w * nv
-    let mvOff = w * nv
     var jPtr = a.efcJ
     if a.sparse and nefc > 0:
       let jd = scratchNoZero(jSparseBuf, nefc * nvPad)
@@ -1075,6 +1628,17 @@ proc newtonSolveWorker(arg: pointer, tid, nthreads: int) {.nimcall, gcsafe.} =
           jd[row + int(a.jColind[jW + radr + k])] = a.efcJ[jW + radr + k]
       jPtr = jd
       jWorldOff = 0
+
+    for r in 0 ..< nefc:
+      let jRow = jWorldOff + r * nvPad
+      let cBase = r * nv
+      var cnt = 0'i32
+      for i in 0 ..< nv:
+        if jPtr[jRow + i] != 0.0'f32:
+          rowColsL[cBase + int(cnt)] = int32(i)
+          inc cnt
+      rowNnzL[r] = cnt
+
     let useTree = a.tree and nv <= JRowMax and a.parent != nil and a.anc != nil and a.depth != nil and
       denseRowsAreChains(jPtr, jWorldOff, nv, nvPad, nefc, a.anc, a.depth)
 
@@ -1083,19 +1647,20 @@ proc newtonSolveWorker(arg: pointer, tid, nthreads: int) {.nimcall, gcsafe.} =
     else:
       copyMem(addr a.qacc[qaOff], addr a.qaccSmooth[qasOff], nv * sizeof(float32))
 
-    a.solverNiter[w] = 0
-    a.done[w] = false
-    a.searchDot[w] = 0.0'f32
-    a.searchUnchanged[w] = false
-    a.lsExhausted[w] = false
+    var solverNiter = 0'i32
+    var searchUnchanged = false
+    var lsExhausted = false
 
     # Jaref = J @ qacc - aref
     for efcid in 0 ..< nefc:
       let jRow = jWorldOff + efcid * nvPad
+      let rn = int(rowNnzL[efcid])
+      let cBase = efcid * nv
       var jr = 0.0'f32
-      for i in 0 ..< nv:
-        jr += jPtr[jRow + i] * a.qacc[qaOff + i]
-      a.jaref[efcOff + efcid] = jr - a.efcAref[efcOff + efcid]
+      for k in 0 ..< rn:
+        let col = int(rowColsL[cBase + k])
+        jr += jPtr[jRow + col] * a.qacc[qaOff + col]
+      jarefL[efcid] = jr - a.efcAref[efcOff + efcid]
 
     # Ma = M @ qacc
     for i in 0 ..< nv:
@@ -1111,28 +1676,32 @@ proc newtonSolveWorker(arg: pointer, tid, nthreads: int) {.nimcall, gcsafe.} =
     for efcid in 0 ..< nefc:
       let d = a.efcD[efcOff + efcid]
       let f = if efcid >= ne and efcid < nenf: a.efcFrictionloss[efcOff + efcid] else: 0.0'f32
-      let (force, state) = evalPyramidalRow(efcid, ne, nenf, a.jaref[efcOff + efcid], d, f)
+      let (force, state) = evalPyramidalRow(efcid, ne, nenf, jarefL[efcid], d, f)
       a.efcForce[efcOff + efcid] = force
       a.efcState[efcOff + efcid] = state
       if force != 0.0'f32:
         let jRow = jWorldOff + efcid * nvPad
-        for i in 0 ..< nv:
-          a.qfrcConstraint[qcOff + i] += force * jPtr[jRow + i]
+        let rn = int(rowNnzL[efcid])
+        let cBase = efcid * nv
+        for k in 0 ..< rn:
+          let col = int(rowColsL[cBase + k])
+          a.qfrcConstraint[qcOff + col] += force * jPtr[jRow + col]
 
     # Initial gradient & H = M + J^T D_quad J in thread-local L1 buffer
     var gDot = 0.0'f32
     for i in 0 ..< nv:
       let g = a.efcMa[maOff + i] - a.qfrcSmooth[qsOff + i] - a.qfrcConstraint[qcOff + i]
-      a.grad[gradOff + i] = g
+      gradL[i] = g
       gDot += g * g
-    a.gradDot[w] = gDot
-    a.gradScale[w] = 1.0'f32
+    var gradScale = 1.0'f32
 
     zeroMem(hLocal, nv * nvPad * sizeof(float32))
     for e in 0 ..< a.nC:
-      let col = int(a.mColind[e])
-      let row = int(a.mHinitI[e])
-      hLocal[col * nvPad + row] += a.M[mOff + e]
+      let mVal = a.M[mOff + e]
+      if mVal != 0.0'f32:
+        let col = int(a.mColind[e])
+        let row = int(a.mHinitI[e])
+        hLocal[col * nvPad + row] += mVal
 
     for efcid in 0 ..< nefc:
       if a.efcState[efcOff + efcid] != Quadratic:
@@ -1141,159 +1710,176 @@ proc newtonSolveWorker(arg: pointer, tid, nthreads: int) {.nimcall, gcsafe.} =
       if dk == 0.0'f32:
         continue
       let jk = jWorldOff + efcid * nvPad
-      if nvPad <= JRowMax:
-        # copy the row locally: with raw float pointers gcc must assume the
-        # hLocal stores alias the J row and cannot vectorize the update
-        for q in 0 ..< nv:
-          jrow[q] = jPtr[jk + q]
-        for i in 0 ..< nv:
-          let ji = dk * jrow[i]
+      let rn = int(rowNnzL[efcid])
+      let cBase = efcid * nv
+      if rn <= JRowMax:
+        for k in 0 ..< rn:
+          jrow[k] = jPtr[jk + int(rowColsL[cBase + k])]
+        for ki in 0 ..< rn:
+          let ji = dk * jrow[ki]
           if ji == 0.0'f32:
             continue
-          let hRow = i * nvPad
-          for jj in i ..< nv:
-            hLocal[hRow + jj] += ji * jrow[jj]
+          let hRow = int(rowColsL[cBase + ki]) * nvPad
+          for kj in ki ..< rn:
+            hLocal[hRow + int(rowColsL[cBase + kj])] += ji * jrow[kj]
       else:
-        for i in 0 ..< nv:
+        for ki in 0 ..< rn:
+          let i = int(rowColsL[cBase + ki])
           let ji = dk * jPtr[jk + i]
           if ji == 0.0'f32:
             continue
           let hRow = i * nvPad
-          for jj in i ..< nv:
+          for kj in ki ..< rn:
+            let jj = int(rowColsL[cBase + kj])
             hLocal[hRow + jj] += ji * jPtr[jk + jj]
 
+    var rowEndEnv {.noinit.}: array[512, int32]
+    let rowEndPtr = cast[ptr UncheckedArray[int32]](addr rowEndEnv[0])
     for i in 0 ..< nv:
       let rowOff = i * nvPad + i
       copyMem(addr factorPtr[rowOff], addr hLocal[rowOff], (nv - i) * sizeof(float32))
     if useTree:
       treeFactorize(factorPtr, nv, nvPad, a.parent, a.descPtr, a.descIdx)
     else:
-      choleskyFactorize(factorPtr, nv, nvPad)
+      choleskyFactorizeEnv(factorPtr, nv, nvPad, rowEndPtr)
 
-    let xw = at(a.search, sOff)
     for i in 0 ..< nv:
-      xw[i] = a.grad[gradOff + i]
+      searchL[i] = gradL[i]
     if useTree:
-      treeSolve(factorPtr, nv, nvPad, a.parent, a.descPtr, a.descIdx, xw, xw, treeWorkPtr)
+      treeSolve(factorPtr, nv, nvPad, a.parent, a.descPtr, a.descIdx, searchL, searchL, treeWorkPtr)
     else:
-      choleskySolve(factorPtr, nv, nvPad, xw)
+      choleskySolveEnv(factorPtr, nv, nvPad, searchL, rowEndPtr)
 
-    var sd = 0.0'f32
-    var nd = 0.0'f32
+    var searchDot = 0.0'f32
+    var newtonDecrement = 0.0'f32
     for i in 0 ..< nv:
-      let xi = xw[i]
-      sd += xi * xi
-      nd += a.grad[gradOff + i] * xi
-      xw[i] = -xi
-    a.searchDot[w] = sd
-    a.newtonDecrement[w] = nd
+      let xi = searchL[i]
+      searchDot += xi * xi
+      newtonDecrement += gradL[i] * xi
+      searchL[i] = -xi
 
     let tolerance = a.optTolerance[w mod a.nTol]
     let meaninertia = a.statMeaninertia[w mod a.nMeaninertia]
     let invScale = 1.0'f32 / (meaninertia * float32(nv))
 
     for iter in 0 ..< a.optIterations:
-      if a.done[w]:
-        break
-
-      if not a.searchUnchanged[w]:
+      if not searchUnchanged:
         for i in 0 ..< nv:
           var acc = 0.0'f32
           let rStart = int(a.mMulmRowadr[i])
           let rEnd = int(a.mMulmRowadr[i + 1])
           for k in rStart ..< rEnd:
-            acc += a.M[mOff + int(a.mMulmMadr[k])] * a.search[sOff + int(a.mMulmCol[k])]
-          a.mv[mvOff + i] = acc
+            acc += a.M[mOff + int(a.mMulmMadr[k])] * searchL[int(a.mMulmCol[k])]
+          mvL[i] = acc
         for efcid in 0 ..< nefc:
           let jRow = jWorldOff + efcid * nvPad
+          let rn = int(rowNnzL[efcid])
+          let cBase = efcid * nv
           var jvVal = 0.0'f32
-          for i in 0 ..< nv:
-            jvVal += jPtr[jRow + i] * a.search[sOff + i]
-          a.jv[efcOff + efcid] = jvVal
+          for k in 0 ..< rn:
+            let col = int(rowColsL[cBase + k])
+            jvVal += jPtr[jRow + col] * searchL[col]
+          jvL[efcid] = jvVal
 
-      linesearchPyramidalWorld(
-        w, jWorldOff, nv, nvPad, njmax, a.lsIterations,
+      var improvement = 0.0'f32
+      var alphaVal = 0.0'f32
+      linesearchPyramidalLocal(
+        w, ne, nf, nefc, nv, a.lsIterations,
         a.nTol, a.nLsTol, a.nMeaninertia, a.qfrcSmoothStride, a.qaccStride, a.maStride,
-        false, true,
+        true, false,
         a.optTolerance, a.optLsTolerance, a.statMeaninertia,
-        a.ne, a.nf, a.nefc,
-        a.qfrcSmooth, jPtr, a.efcD, a.efcFrictionloss,
-        a.searchUnchanged, a.lsExhausted,
-        a.jaref, a.search, a.searchDot, a.mv, a.jv,
-        a.qacc, a.efcMa, a.improvement, a.alpha,
-        a.overflow,
+        a.qfrcSmooth, a.efcD, a.efcFrictionloss, efcOff,
+        jarefL, searchL, mvL, jvL, searchDot,
+        a.qacc, a.efcMa, a.overflow,
+        improvement, alphaVal, lsExhausted,
       )
 
       var quadChanged = 0
-      var stateChanged = if a.lsExhausted[w]: 1'i32 else: 0'i32
+      var stateChanged = if lsExhausted: 1'i32 else: 0'i32
       for efcid in 0 ..< nefc:
         let oldState = a.efcState[efcOff + efcid]
         let d = a.efcD[efcOff + efcid]
         let f = if efcid >= ne and efcid < nenf: a.efcFrictionloss[efcOff + efcid] else: 0.0'f32
-        let (force, newState) = evalPyramidalRow(efcid, ne, nenf, a.jaref[efcOff + efcid], d, f)
+        let (force, newState) = evalPyramidalRow(efcid, ne, nenf, jarefL[efcid], d, f)
         a.efcForce[efcOff + efcid] = force
         a.efcState[efcOff + efcid] = newState
         if (oldState == Quadratic) != (newState == Quadratic):
-          a.quadChangedIds[efcOff + quadChanged] = int32(efcid)
+          quadChangedL[quadChanged] = int32(efcid)
           inc quadChanged
         if oldState != newState:
           inc stateChanged
 
-      a.quadChangedCount[w] = int32(quadChanged)
-      a.stateChangedCount[w] = stateChanged
-
       if stateChanged == 0:
-        a.searchUnchanged[w] = true
-        let sigma = a.gradScale[w]
-        let newSigma = sigma - a.alpha[w]
+        searchUnchanged = true
+        let sigma = gradScale
+        let newSigma = sigma - alphaVal
         let ratio = if sigma != 0.0'f32: newSigma / sigma else: 0.0'f32
         let ratioSq = ratio * ratio
-        a.gradDot[w] *= ratioSq
-        a.newtonDecrement[w] *= ratioSq
-        a.gradScale[w] = newSigma
+        gDot *= ratioSq
+        newtonDecrement *= ratioSq
+        gradScale = newSigma
       else:
-        a.searchUnchanged[w] = false
-        a.gradScale[w] = 1.0'f32
+        searchUnchanged = false
+        gradScale = 1.0'f32
         zeroMem(addr a.qfrcConstraint[qcOff], nv * sizeof(float32))
         for efcid in 0 ..< nefc:
           let force = a.efcForce[efcOff + efcid]
           if force != 0.0'f32:
             let jRow = jWorldOff + efcid * nvPad
-            for i in 0 ..< nv:
-              a.qfrcConstraint[qcOff + i] += force * jPtr[jRow + i]
+            let rn = int(rowNnzL[efcid])
+            let cBase = efcid * nv
+            for k in 0 ..< rn:
+              let col = int(rowColsL[cBase + k])
+              a.qfrcConstraint[qcOff + col] += force * jPtr[jRow + col]
 
         var gDotIter = 0.0'f32
         for i in 0 ..< nv:
           let g = a.efcMa[maOff + i] - a.qfrcSmooth[qsOff + i] - a.qfrcConstraint[qcOff + i]
-          a.grad[gradOff + i] = g
+          gradL[i] = g
           gDotIter += g * g
-        a.gradDot[w] = gDotIter
+        gDot = gDotIter
+
+        let earlyImpr = improvement * invScale
+        let earlyGrad = sqrt(gDot) * invScale
+        let earlyDone =
+          (alphaVal == 0.0'f32) or
+          (earlyImpr > 0.0'f32 and earlyImpr < tolerance) or
+          (earlyGrad < tolerance)
+        if earlyDone or int(solverNiter) + 1 == a.optIterations:
+          solverNiter += 1
+          if not earlyDone:
+            a.overflow[w] = a.overflow[w] or OverflowIterations
+          break
 
         if quadChanged > 0:
           for cIdx in 0 ..< quadChanged:
-            let efcid = int(a.quadChangedIds[efcOff + cIdx])
+            let efcid = int(quadChangedL[cIdx])
             let d = a.efcD[efcOff + efcid]
             let dk = if a.efcState[efcOff + efcid] == Quadratic: d else: -d
             if dk == 0.0'f32:
               continue
             let jk = jWorldOff + efcid * nvPad
-            if nvPad <= JRowMax:
-              for q in 0 ..< nv:
-                jrow[q] = jPtr[jk + q]
-              for i in 0 ..< nv:
-                let ji = dk * jrow[i]
+            let rn = int(rowNnzL[efcid])
+            let cBase = efcid * nv
+            if rn <= JRowMax:
+              for k in 0 ..< rn:
+                jrow[k] = jPtr[jk + int(rowColsL[cBase + k])]
+              for ki in 0 ..< rn:
+                let ji = dk * jrow[ki]
                 if ji == 0.0'f32:
                   continue
-                let hRow = i * nvPad
-                for jj in i ..< nv:
-                  hLocal[hRow + jj] += ji * jrow[jj]
+                let hRow = int(rowColsL[cBase + ki]) * nvPad
+                for kj in ki ..< rn:
+                  hLocal[hRow + int(rowColsL[cBase + kj])] += ji * jrow[kj]
             else:
-              for i in 0 ..< nv:
+              for ki in 0 ..< rn:
+                let i = int(rowColsL[cBase + ki])
                 let ji = dk * jPtr[jk + i]
                 if ji == 0.0'f32:
                   continue
                 let hRow = i * nvPad
-                for jj in i ..< nv:
+                for kj in ki ..< rn:
+                  let jj = int(rowColsL[cBase + kj])
                   hLocal[hRow + jj] += ji * jPtr[jk + jj]
           for i in 0 ..< nv:
             let rowOff = i * nvPad + i
@@ -1301,43 +1887,42 @@ proc newtonSolveWorker(arg: pointer, tid, nthreads: int) {.nimcall, gcsafe.} =
           if useTree:
             treeFactorize(factorPtr, nv, nvPad, a.parent, a.descPtr, a.descIdx)
           else:
-            choleskyFactorize(factorPtr, nv, nvPad)
+            choleskyFactorizeEnv(factorPtr, nv, nvPad, rowEndPtr)
 
         for i in 0 ..< nv:
-          xw[i] = a.grad[gradOff + i]
+          searchL[i] = gradL[i]
         if useTree:
-          treeSolve(factorPtr, nv, nvPad, a.parent, a.descPtr, a.descIdx, xw, xw, treeWorkPtr)
+          treeSolve(factorPtr, nv, nvPad, a.parent, a.descPtr, a.descIdx, searchL, searchL, treeWorkPtr)
         else:
-          choleskySolve(factorPtr, nv, nvPad, xw)
+          choleskySolveEnv(factorPtr, nv, nvPad, searchL, rowEndPtr)
 
         var sdIter = 0.0'f32
         var ndIter = 0.0'f32
         for i in 0 ..< nv:
-          let xi = xw[i]
+          let xi = searchL[i]
           sdIter += xi * xi
-          ndIter += a.grad[gradOff + i] * xi
-          xw[i] = -xi
-        a.searchDot[w] = sdIter
-        a.newtonDecrement[w] = ndIter
+          ndIter += gradL[i] * xi
+          searchL[i] = -xi
+        searchDot = sdIter
+        newtonDecrement = ndIter
 
-      a.solverNiter[w] += 1
-      let impr = a.improvement[w] * invScale
-      let gradNorm = sqrt(a.gradDot[w]) * invScale
-      let modelImpr = 0.5'f32 * a.newtonDecrement[w] * invScale
+      solverNiter += 1
+      let impr = improvement * invScale
+      let gradNorm = sqrt(gDot) * invScale
+      let modelImpr = 0.5'f32 * newtonDecrement * invScale
       let isDone =
-        (a.alpha[w] == 0.0'f32) or
+        (alphaVal == 0.0'f32) or
         (impr > 0.0'f32 and impr < tolerance) or
         (gradNorm < tolerance) or
         (modelImpr < tolerance)
-      if isDone or int(a.solverNiter[w]) == a.optIterations:
-        if not isDone and int(a.solverNiter[w]) == a.optIterations:
+      if isDone or int(solverNiter) == a.optIterations:
+        if not isDone and int(solverNiter) == a.optIterations:
           a.overflow[w] = a.overflow[w] or OverflowIterations
-        a.done[w] = true
         break
 
-    let gs = a.gradScale[w]
+    a.solverNiter[w] = solverNiter
     for i in 0 ..< nv:
-      a.qfrcConstraint[qcOff + i] = a.efcMa[maOff + i] - a.qfrcSmooth[qsOff + i] - gs * a.grad[gradOff + i]
+      a.qfrcConstraint[qcOff + i] = a.efcMa[maOff + i] - a.qfrcSmooth[qsOff + i] - gradScale * gradL[i]
 
 proc newtonSolveDense*(
   nworld, nv, nvPad, njmax, nC, optIterations, lsIterations, warmstart: int,
@@ -2164,8 +2749,15 @@ func kgVec3(p: ptr UncheckedArray[float32], off: int): Vec3f {.inline.} =
 func kgQuat(p: ptr UncheckedArray[float32], off: int): Quatf {.inline.} =
   Quatf([p[off], p[off + 1], p[off + 2], p[off + 3]])
 
-proc kinematicsWorldBranches(a: ptr KinematicsArgs, w: int) {.nimcall, gcsafe.} =
+proc kinematicsWorldBranches(a: ptr KinematicsArgs, w: int) {.inline, gcsafe.} =
   let qposOff = w * a.qpos0Stride
+  let qp0Base = if a.qpos0Worlds == 1: 0 else: (w mod a.qpos0Worlds) * a.qpos0Stride
+  let bpBase = if a.bodyPosWorlds == 1: 0 else: (w mod a.bodyPosWorlds) * a.bodyPosStride
+  let bqBase = if a.bodyQuatWorlds == 1: 0 else: (w mod a.bodyQuatWorlds) * a.bodyQuatStride
+  let jpBase = if a.jntPosWorlds == 1: 0 else: (w mod a.jntPosWorlds) * a.jntPosStride
+  let jnBase = if a.jntAxisWorlds == 1: 0 else: (w mod a.jntAxisWorlds) * a.jntAxisStride
+  let wbBase = w * a.nbody
+  let wjBase = w * a.njnt
 
   for branch in 0 ..< a.nbranch:
     let start = int(a.bodyBranchStart[branch])
@@ -2180,20 +2772,20 @@ proc kinematicsWorldBranches(a: ptr KinematicsArgs, w: int) {.nimcall, gcsafe.} 
         let qadr = int(a.jntQposadr[jntadr0])
         let xp = kgVec3(a.qpos, qposOff + qadr)
         let xq = normQuat(kgQuat(a.qpos, qposOff + qadr + 3))
-        let xo = (w * a.nbody + bodyid) * 3
+        let xo = (wbBase + bodyid) * 3
         a.xpos[xo] = xp[0]
         a.xpos[xo + 1] = xp[1]
         a.xpos[xo + 2] = xp[2]
-        let qo = (w * a.nbody + bodyid) * 4
+        let qo = (wbBase + bodyid) * 4
         a.xquat[qo] = xq[0]
         a.xquat[qo + 1] = xq[1]
         a.xquat[qo + 2] = xq[2]
         a.xquat[qo + 3] = xq[3]
-        let jo = (w * a.njnt + jntadr0) * 3
+        let jo = (wjBase + jntadr0) * 3
         a.xanchor[jo] = xp[0]
         a.xanchor[jo + 1] = xp[1]
         a.xanchor[jo + 2] = xp[2]
-        let jnOff = (w mod a.jntAxisWorlds) * a.jntAxisStride + jntadr0 * 3
+        let jnOff = jnBase + jntadr0 * 3
         a.xaxis[jo] = a.jntAxis[jnOff]
         a.xaxis[jo + 1] = a.jntAxis[jnOff + 1]
         a.xaxis[jo + 2] = a.jntAxis[jnOff + 2]
@@ -2207,11 +2799,11 @@ proc kinematicsWorldBranches(a: ptr KinematicsArgs, w: int) {.nimcall, gcsafe.} 
         xp = kgVec3(a.mocapPos, (w * a.nmocap + mocapid) * 3)
         xq = kgQuat(a.mocapQuat, (w * a.nmocap + mocapid) * 4)
       else:
-        xp = kgVec3(a.bodyPos, (w mod a.bodyPosWorlds) * a.bodyPosStride + bodyid * 3)
-        xq = kgQuat(a.bodyQuat, (w mod a.bodyQuatWorlds) * a.bodyQuatStride + bodyid * 4)
+        xp = kgVec3(a.bodyPos, bpBase + bodyid * 3)
+        xq = kgQuat(a.bodyQuat, bqBase + bodyid * 4)
 
       if pid >= 0:
-        let pOff = w * a.nbody + pid
+        let pOff = wbBase + pid
         let parentQ = kgQuat(a.xquat, pOff * 4)
         let parentP = kgVec3(a.xpos, pOff * 3)
         let rot = rotVecQuat(xp, parentQ)
@@ -2222,8 +2814,8 @@ proc kinematicsWorldBranches(a: ptr KinematicsArgs, w: int) {.nimcall, gcsafe.} 
       for _ in 0 ..< jntnum:
         let qadr = int(a.jntQposadr[jntadr])
         let jntType = a.jntType[jntadr]
-        let jnOff = (w mod a.jntAxisWorlds) * a.jntAxisStride + jntadr * 3
-        let jpOff = (w mod a.jntPosWorlds) * a.jntPosStride + jntadr * 3
+        let jnOff = jnBase + jntadr * 3
+        let jpOff = jpBase + jntadr * 3
         let jntAxis = kgVec3(a.jntAxis, jnOff)
         let jntPos = kgVec3(a.jntPos, jpOff)
         let xanchor = vadd(rotVecQuat(jntPos, xq), xp)
@@ -2234,15 +2826,15 @@ proc kinematicsWorldBranches(a: ptr KinematicsArgs, w: int) {.nimcall, gcsafe.} 
           xq = mulQuat(xq, qloc)
           xp = vsub(xanchor, rotVecQuat(jntPos, xq))
         elif jntType == JointTypeSlide:
-          let disp = a.qpos[qposOff + qadr] - a.qpos0[(w mod a.qpos0Worlds) * a.qpos0Stride + qadr]
+          let disp = a.qpos[qposOff + qadr] - a.qpos0[qp0Base + qadr]
           xp = Vec3f([xp[0] + xaxis[0] * disp, xp[1] + xaxis[1] * disp, xp[2] + xaxis[2] * disp])
         elif jntType == JointTypeHinge:
-          let q0 = a.qpos0[(w mod a.qpos0Worlds) * a.qpos0Stride + qadr]
+          let q0 = a.qpos0[qp0Base + qadr]
           let qloc = axisAngleToQuat(jntAxis, a.qpos[qposOff + qadr] - q0)
           xq = mulQuat(xq, qloc)
           xp = vsub(xanchor, rotVecQuat(jntPos, xq))
 
-        let jxOff = (w * a.njnt + jntadr) * 3
+        let jxOff = (wjBase + jntadr) * 3
         a.xanchor[jxOff] = xanchor[0]
         a.xanchor[jxOff + 1] = xanchor[1]
         a.xanchor[jxOff + 2] = xanchor[2]
@@ -2252,69 +2844,84 @@ proc kinematicsWorldBranches(a: ptr KinematicsArgs, w: int) {.nimcall, gcsafe.} 
         inc jntadr
 
       xq = normQuat(xq)
-      let xo = (w * a.nbody + bodyid) * 3
+      let xo = (wbBase + bodyid) * 3
       a.xpos[xo] = xp[0]
       a.xpos[xo + 1] = xp[1]
       a.xpos[xo + 2] = xp[2]
-      let qo = (w * a.nbody + bodyid) * 4
+      let qo = (wbBase + bodyid) * 4
       a.xquat[qo] = xq[0]
       a.xquat[qo + 1] = xq[1]
       a.xquat[qo + 2] = xq[2]
       a.xquat[qo + 3] = xq[3]
 
-proc kinematicsWorldBodies(a: ptr KinematicsArgs, w: int) {.nimcall, gcsafe.} =
+proc kinematicsWorldBodies(a: ptr KinematicsArgs, w: int) {.inline, gcsafe.} =
+  let biBase = if a.bodyIposWorlds == 1: 0 else: (w mod a.bodyIposWorlds) * a.bodyIposStride
+  let biqBase = if a.bodyIquatWorlds == 1: 0 else: (w mod a.bodyIquatWorlds) * a.bodyIquatStride
+  let wbBase = w * a.nbody
   for bodyid in 0 ..< a.nbody:
-    let q = kgQuat(a.xquat, (w * a.nbody + bodyid) * 4)
-    let p = kgVec3(a.xpos, (w * a.nbody + bodyid) * 3)
+    let wb = wbBase + bodyid
+    let q = kgQuat(a.xquat, wb * 4)
+    let p = kgVec3(a.xpos, wb * 3)
     let m = quatToMat(q)
-    let mo = (w * a.nbody + bodyid) * 9
+    let mo = wb * 9
     for i in 0 ..< 9:
       a.xmat[mo + i] = m[i]
-    let ipos = kgVec3(a.bodyIpos, (w mod a.bodyIposWorlds) * a.bodyIposStride + bodyid * 3)
-    let iquat = kgQuat(a.bodyIquat, (w mod a.bodyIquatWorlds) * a.bodyIquatStride + bodyid * 4)
+    let ipos = kgVec3(a.bodyIpos, biBase + bodyid * 3)
+    let iquat = kgQuat(a.bodyIquat, biqBase + bodyid * 4)
     let xi = vadd(rotVecQuat(ipos, q), p)
-    let xio = (w * a.nbody + bodyid) * 3
+    let xio = wb * 3
     a.xipos[xio] = xi[0]
     a.xipos[xio + 1] = xi[1]
     a.xipos[xio + 2] = xi[2]
     let im = quatToMat(mulQuat(q, iquat))
-    let imo = (w * a.nbody + bodyid) * 9
     for i in 0 ..< 9:
-      a.ximat[imo + i] = im[i]
+      a.ximat[mo + i] = im[i]
 
-proc kinematicsWorldGeoms(a: ptr KinematicsArgs, w: int) {.nimcall, gcsafe.} =
+proc kinematicsWorldGeoms(a: ptr KinematicsArgs, w: int) {.inline, gcsafe.} =
+  let gpBase = if a.geomPosWorlds == 1: 0 else: (w mod a.geomPosWorlds) * a.geomPosStride
+  let gqBase = if a.geomQuatWorlds == 1: 0 else: (w mod a.geomQuatWorlds) * a.geomQuatStride
+  let wbBase = w * a.nbody
+  let wgBase = w * a.ngeom
   for geomid in 0 ..< a.ngeom:
     let bodyid = int(a.geomBodyid[geomid])
     if a.bodyWeldid[bodyid] == 0 and a.bodyMocapid[int(a.bodyRootid[bodyid])] == -1:
       continue
-    let xq = kgQuat(a.xquat, (w * a.nbody + bodyid) * 4)
-    let xp = kgVec3(a.xpos, (w * a.nbody + bodyid) * 3)
-    let gpos = kgVec3(a.geomPos, (w mod a.geomPosWorlds) * a.geomPosStride + geomid * 3)
-    let gquat = kgQuat(a.geomQuat, (w mod a.geomQuatWorlds) * a.geomQuatStride + geomid * 4)
+    let wb = wbBase + bodyid
+    let xq = kgQuat(a.xquat, wb * 4)
+    let xp = kgVec3(a.xpos, wb * 3)
+    let gpos = kgVec3(a.geomPos, gpBase + geomid * 3)
+    let gquat = kgQuat(a.geomQuat, gqBase + geomid * 4)
     let gp = vadd(rotVecQuat(gpos, xq), xp)
-    let go = (w * a.ngeom + geomid) * 3
+    let wg = wgBase + geomid
+    let go = wg * 3
     a.geomXpos[go] = gp[0]
     a.geomXpos[go + 1] = gp[1]
     a.geomXpos[go + 2] = gp[2]
     let gm = quatToMat(mulQuat(xq, gquat))
-    let gmo = (w * a.ngeom + geomid) * 9
+    let gmo = wg * 9
     for i in 0 ..< 9:
       a.geomXmat[gmo + i] = gm[i]
 
-proc kinematicsWorldSites(a: ptr KinematicsArgs, w: int) {.nimcall, gcsafe.} =
+proc kinematicsWorldSites(a: ptr KinematicsArgs, w: int) {.inline, gcsafe.} =
+  let spBase = if a.sitePosWorlds == 1: 0 else: (w mod a.sitePosWorlds) * a.sitePosStride
+  let sqBase = if a.siteQuatWorlds == 1: 0 else: (w mod a.siteQuatWorlds) * a.siteQuatStride
+  let wbBase = w * a.nbody
+  let wsBase = w * a.nsite
   for siteid in 0 ..< a.nsite:
     let bodyid = int(a.siteBodyid[siteid])
-    let xq = kgQuat(a.xquat, (w * a.nbody + bodyid) * 4)
-    let xp = kgVec3(a.xpos, (w * a.nbody + bodyid) * 3)
-    let spos = kgVec3(a.sitePos, (w mod a.sitePosWorlds) * a.sitePosStride + siteid * 3)
-    let squat = kgQuat(a.siteQuat, (w mod a.siteQuatWorlds) * a.siteQuatStride + siteid * 4)
+    let wb = wbBase + bodyid
+    let xq = kgQuat(a.xquat, wb * 4)
+    let xp = kgVec3(a.xpos, wb * 3)
+    let spos = kgVec3(a.sitePos, spBase + siteid * 3)
+    let squat = kgQuat(a.siteQuat, sqBase + siteid * 4)
     let sp = vadd(rotVecQuat(spos, xq), xp)
-    let so = (w * a.nsite + siteid) * 3
+    let ws = wsBase + siteid
+    let so = ws * 3
     a.siteXpos[so] = sp[0]
     a.siteXpos[so + 1] = sp[1]
     a.siteXpos[so + 2] = sp[2]
     let sm = quatToMat(mulQuat(xq, squat))
-    let smo = (w * a.nsite + siteid) * 9
+    let smo = ws * 9
     for i in 0 ..< 9:
       a.siteXmat[smo + i] = sm[i]
 
@@ -4362,3 +4969,3044 @@ proc rneDense*(
     cfrcInt: toPtr[float32](cfrcInt), qfrcBias: toPtr[float32](qfrcBias),
   )
   runJob(rneWorker, addr args, nworld)
+
+
+# ==============================================================================
+# Bit-exact sparse-Jacobian Newton solver (mirror of solver._solve for is_sparse=True).
+# ==============================================================================
+
+type
+  NewtonSparseExactArgs = object
+    nworld, nv, nvPad, njmax, nC, jNnz, optIterations, lsIterations: int
+    groupsPerWorld, slotsPerWorld: int
+    nTol, nLsTol, nMeaninertia: int
+    qfrcSmoothStride, qaccSmoothStride, qaccWarmstartStride, qaccStride, qfrcConstraintStride, maStride: int
+    warmstart: bool
+    optTolerance, optLsTolerance, statMeaninertia: ptr UncheckedArray[float32]
+    mColind, mHinitI, mMulmRowadr, mMulmCol, mMulmMadr: ptr UncheckedArray[int32]
+    ne, nf, nefc, solverNiter, overflow: ptr UncheckedArray[int32]
+    jtdajAdr, jtdajNrow, jtdajNblock, jRowadr, jRownnz, jColind: ptr UncheckedArray[int32]
+    M, qfrcSmooth, qaccSmooth, qaccWarmstart, qacc, qfrcConstraint: ptr UncheckedArray[float32]
+    efcJ, efcD, efcAref, efcFrictionloss, efcForce, efcMa: ptr UncheckedArray[float32]
+    efcState: ptr UncheckedArray[int32]
+
+proc newtonSolveSparseWorld(
+  w, nv, nvPad, njmax, nC, jNnz, optIterations, lsIterations: int,
+  groupsPerWorld, slotsPerWorld: int,
+  nTol, nLsTol, nMeaninertia: int,
+  qfrcSmoothStride, qaccSmoothStride, qaccWarmstartStride, qaccStride, qfrcConstraintStride, maStride: int,
+  warmstart: bool,
+  optTolerance, optLsTolerance, statMeaninertia: ptr UncheckedArray[float32],
+  mColind, mHinitI, mMulmRowadr, mMulmCol, mMulmMadr: ptr UncheckedArray[int32],
+  neArr, nfArr, nefcArr, solverNiterOut, overflow: ptr UncheckedArray[int32],
+  jtdajAdr, jtdajNrow, jtdajNblock, jRowadr, jRownnz, jColind: ptr UncheckedArray[int32],
+  M, qfrcSmooth, qaccSmooth, qaccWarmstart, qacc, qfrcConstraint: ptr UncheckedArray[float32],
+  efcJ, efcD, efcAref, efcFrictionloss, efcForce, efcMa: ptr UncheckedArray[float32],
+  efcState: ptr UncheckedArray[int32],
+  hLocal, factorPtr, jarefL, jvL, searchL, mvL, gradL: ptr UncheckedArray[float32],
+  quadChangedL: ptr UncheckedArray[int32],
+) {.inline.} =
+  let ne = int(neArr[w])
+  let nf = int(nfArr[w])
+  let nefc = min(njmax, int(nefcArr[w]))
+  let nenf = min(ne + nf, nefc)
+  let qaOff = w * qaccStride
+  let qasOff = w * qaccSmoothStride
+  let qawOff = w * qaccWarmstartStride
+  let qsOff = w * qfrcSmoothStride
+  let qcOff = w * qfrcConstraintStride
+  let maOff = w * maStride
+  let mOff = w * nC
+  let efcOff = w * njmax
+  let jW = w * jNnz
+
+  if warmstart and int(nefcArr[w]) > 0:
+    copyMem(addr qacc[qaOff], addr qaccWarmstart[qawOff], nv * sizeof(float32))
+  else:
+    copyMem(addr qacc[qaOff], addr qaccSmooth[qasOff], nv * sizeof(float32))
+
+  var solverNiter = 0'i32
+  var searchUnchanged = false
+  var lsExhausted = false
+
+  # Jaref = J @ qacc - aref (exact sparse row order)
+  for efcid in 0 ..< nefc:
+    let radr = int(jRowadr[efcOff + efcid])
+    let rnnz = int(jRownnz[efcOff + efcid])
+    var jr = 0.0'f32
+    for k in 0 ..< rnnz:
+      let sid = jW + radr + k
+      jr += efcJ[sid] * qacc[qaOff + int(jColind[sid])]
+    jarefL[efcid] = jr - efcAref[efcOff + efcid]
+
+  # Ma = M @ qacc
+  for i in 0 ..< nv:
+    var acc = 0.0'f32
+    let rStart = int(mMulmRowadr[i])
+    let rEnd = int(mMulmRowadr[i + 1])
+    for k in rStart ..< rEnd:
+      acc += M[mOff + int(mMulmMadr[k])] * qacc[qaOff + int(mMulmCol[k])]
+    efcMa[maOff + i] = acc
+
+  # Initial constraint evaluation & qfrc_constraint = J^T @ force
+  zeroMem(addr qfrcConstraint[qcOff], nv * sizeof(float32))
+  for efcid in 0 ..< nefc:
+    let d = efcD[efcOff + efcid]
+    let f = if efcid >= ne and efcid < nenf: efcFrictionloss[efcOff + efcid] else: 0.0'f32
+    let (force, state) = evalPyramidalRow(efcid, ne, nenf, jarefL[efcid], d, f)
+    efcForce[efcOff + efcid] = force
+    efcState[efcOff + efcid] = state
+    if force != 0.0'f32:
+      let radr = int(jRowadr[efcOff + efcid])
+      let rnnz = int(jRownnz[efcOff + efcid])
+      for k in 0 ..< rnnz:
+        let sid = jW + radr + k
+        qfrcConstraint[qcOff + int(jColind[sid])] += efcJ[sid] * force
+
+  var gDot = 0.0'f32
+  for i in 0 ..< nv:
+    let g = efcMa[maOff + i] - qfrcSmooth[qsOff + i] - qfrcConstraint[qcOff + i]
+    gradL[i] = g
+    gDot += g * g
+  var gradScale = 1.0'f32
+
+  # Initial H = M + J^T D_quad J matching _JTDACJ_sparse group order
+  zeroMem(hLocal, nv * nvPad * sizeof(float32))
+  for e in 0 ..< nC:
+    let mVal = M[mOff + e]
+    if mVal != 0.0'f32:
+      hLocal[int(mColind[e]) * nvPad + int(mHinitI[e])] = mVal
+
+  let count = int(jtdajNblock[w])
+  let gpw = max(1, min(groupsPerWorld, count))
+  for slot in 0 ..< gpw:
+    var groupid = slot
+    while groupid < count:
+      let headRow = int(jtdajAdr[efcOff + groupid])
+      let blockRows = int(jtdajNrow[efcOff + groupid])
+      let headAdr = int(jRowadr[efcOff + headRow])
+      let support = int(jRownnz[efcOff + headRow])
+      var anyQuad = false
+      for m in 0 ..< blockRows:
+        if efcState[efcOff + headRow + m] == Quadratic:
+          anyQuad = true
+          break
+      if anyQuad and support > 0:
+        for bc in 0 ..< support:
+          let dofCol = int(jColind[jW + headAdr + bc])
+          for br in 0 .. bc:
+            let dofRow = int(jColind[jW + headAdr + br])
+            var hval = 0.0'f32
+            for m in 0 ..< blockRows:
+              let mRow = headRow + m
+              if efcState[efcOff + mRow] == Quadratic:
+                let mAdr = jW + int(jRowadr[efcOff + mRow])
+                hval += efcJ[mAdr + br] * efcD[efcOff + mRow] * efcJ[mAdr + bc]
+            if hval != 0.0'f32:
+              let r = min(dofRow, dofCol)
+              let c = max(dofRow, dofCol)
+              hLocal[r * nvPad + c] += hval
+      groupid += groupsPerWorld
+
+  var rowEndEnv {.noinit.}: array[512, int32]
+  let rowEndPtr = cast[ptr UncheckedArray[int32]](addr rowEndEnv[0])
+  for i in 0 ..< nv:
+    let rowOff = i * nvPad + i
+    copyMem(addr factorPtr[rowOff], addr hLocal[rowOff], (nv - i) * sizeof(float32))
+  choleskyFactorizeEnv(factorPtr, nv, nvPad, rowEndPtr)
+
+  for i in 0 ..< nv:
+    searchL[i] = gradL[i]
+  choleskySolveEnv(factorPtr, nv, nvPad, searchL, rowEndPtr)
+
+  var searchDot = 0.0'f32
+  var newtonDecrement = 0.0'f32
+  for i in 0 ..< nv:
+    let xi = searchL[i]
+    searchDot += xi * xi
+    newtonDecrement += gradL[i] * xi
+    searchL[i] = -xi
+
+  let tolerance = optTolerance[w mod nTol]
+  let meaninertia = statMeaninertia[w mod nMeaninertia]
+  let invScale = 1.0'f32 / (meaninertia * float32(nv))
+
+  for iter in 0 ..< optIterations:
+    if not searchUnchanged:
+      for i in 0 ..< nv:
+        var acc = 0.0'f32
+        let rStart = int(mMulmRowadr[i])
+        let rEnd = int(mMulmRowadr[i + 1])
+        for k in rStart ..< rEnd:
+          acc += M[mOff + int(mMulmMadr[k])] * searchL[int(mMulmCol[k])]
+        mvL[i] = acc
+      for efcid in 0 ..< nefc:
+        let radr = int(jRowadr[efcOff + efcid])
+        let rnnz = int(jRownnz[efcOff + efcid])
+        var jvVal = 0.0'f32
+        for k in 0 ..< rnnz:
+          let sid = jW + radr + k
+          jvVal += efcJ[sid] * searchL[int(jColind[sid])]
+        jvL[efcid] = jvVal
+
+    var improvement = 0.0'f32
+    var alphaVal = 0.0'f32
+    linesearchPyramidalLocal(
+      w, ne, nf, nefc, nv, lsIterations,
+      nTol, nLsTol, nMeaninertia, qfrcSmoothStride, qaccStride, maStride,
+      true, true,
+      optTolerance, optLsTolerance, statMeaninertia,
+      qfrcSmooth, efcD, efcFrictionloss, efcOff,
+      jarefL, searchL, mvL, jvL, searchDot,
+      qacc, efcMa, overflow,
+      improvement, alphaVal, lsExhausted,
+    )
+
+    var quadChanged = 0
+    var stateChanged = if lsExhausted: 1'i32 else: 0'i32
+    for efcid in 0 ..< nefc:
+      let oldState = efcState[efcOff + efcid]
+      let d = efcD[efcOff + efcid]
+      let f = if efcid >= ne and efcid < nenf: efcFrictionloss[efcOff + efcid] else: 0.0'f32
+      let (force, newState) = evalPyramidalRow(efcid, ne, nenf, jarefL[efcid], d, f)
+      efcForce[efcOff + efcid] = force
+      efcState[efcOff + efcid] = newState
+      if (oldState == Quadratic) != (newState == Quadratic):
+        quadChangedL[quadChanged] = int32(efcid)
+        inc quadChanged
+      if oldState != newState:
+        inc stateChanged
+
+    if stateChanged == 0:
+      searchUnchanged = true
+      let sigma = gradScale
+      let newSigma = sigma - alphaVal
+      let ratio = if sigma != 0.0'f32: newSigma / sigma else: 0.0'f32
+      let ratioSq = ratio * ratio
+      gDot *= ratioSq
+      newtonDecrement *= ratioSq
+      gradScale = newSigma
+    else:
+      searchUnchanged = false
+      gradScale = 1.0'f32
+      zeroMem(addr qfrcConstraint[qcOff], nv * sizeof(float32))
+      for efcid in 0 ..< nefc:
+        let force = efcForce[efcOff + efcid]
+        if force != 0.0'f32:
+          let radr = int(jRowadr[efcOff + efcid])
+          let rnnz = int(jRownnz[efcOff + efcid])
+          for k in 0 ..< rnnz:
+            let sid = jW + radr + k
+            qfrcConstraint[qcOff + int(jColind[sid])] += efcJ[sid] * force
+
+      var gDotIter = 0.0'f32
+      for i in 0 ..< nv:
+        let g = efcMa[maOff + i] - qfrcSmooth[qsOff + i] - qfrcConstraint[qcOff + i]
+        gradL[i] = g
+        gDotIter += g * g
+      gDot = gDotIter
+
+      let earlyImpr = improvement * invScale
+      let earlyGrad = sqrt(gDot) * invScale
+      let earlyDone =
+        (alphaVal == 0.0'f32) or
+        (earlyImpr > 0.0'f32 and earlyImpr < tolerance) or
+        (earlyGrad < tolerance)
+      if earlyDone or int(solverNiter) + 1 == optIterations:
+        solverNiter += 1
+        if not earlyDone:
+          overflow[w] = overflow[w] or OverflowIterations
+        break
+
+      if quadChanged > 0:
+        let spw = max(1, min(slotsPerWorld, quadChanged))
+        for slot in 0 ..< spw:
+          var cIdx = slot
+          while cIdx < quadChanged:
+            let efcid = int(quadChangedL[cIdx])
+            let d = efcD[efcOff + efcid]
+            let sign = if efcState[efcOff + efcid] == Quadratic: d else: -d
+            let radr = jW + int(jRowadr[efcOff + efcid])
+            let rnnz = int(jRownnz[efcOff + efcid])
+            for ii in 0 ..< rnnz:
+              let ji = efcJ[radr + ii]
+              let ci = int(jColind[radr + ii])
+              for jj in 0 .. ii:
+                let h = sign * ji * efcJ[radr + jj]
+                if h != 0.0'f32:
+                  let cj = int(jColind[radr + jj])
+                  hLocal[min(ci, cj) * nvPad + max(ci, cj)] += h
+            cIdx += slotsPerWorld
+        for i in 0 ..< nv:
+          let rowOff = i * nvPad + i
+          copyMem(addr factorPtr[rowOff], addr hLocal[rowOff], (nv - i) * sizeof(float32))
+        choleskyFactorizeEnv(factorPtr, nv, nvPad, rowEndPtr)
+
+      for i in 0 ..< nv:
+        searchL[i] = gradL[i]
+      choleskySolveEnv(factorPtr, nv, nvPad, searchL, rowEndPtr)
+
+      var sdIter = 0.0'f32
+      var ndIter = 0.0'f32
+      for i in 0 ..< nv:
+        let xi = searchL[i]
+        sdIter += xi * xi
+        ndIter += gradL[i] * xi
+        searchL[i] = -xi
+      searchDot = sdIter
+      newtonDecrement = ndIter
+
+    solverNiter += 1
+    let impr = improvement * invScale
+    let gradNorm = sqrt(gDot) * invScale
+    let modelImpr = 0.5'f32 * newtonDecrement * invScale
+    let isDone =
+      (alphaVal == 0.0'f32) or
+      (impr > 0.0'f32 and impr < tolerance) or
+      (gradNorm < tolerance) or
+      (modelImpr < tolerance)
+    if isDone or int(solverNiter) == optIterations:
+      if not isDone and int(solverNiter) == optIterations:
+        overflow[w] = overflow[w] or OverflowIterations
+      break
+
+  solverNiterOut[w] = solverNiter
+  for i in 0 ..< nv:
+    qfrcConstraint[qcOff + i] = efcMa[maOff + i] - qfrcSmooth[qsOff + i] - gradScale * gradL[i]
+
+proc newtonSparseExactWorker(arg: pointer, tid, nthreads: int) {.nimcall, gcsafe.} =
+  let a = cast[ptr NewtonSparseExactArgs](arg)
+  let nv = a.nv
+  let nvPad = a.nvPad
+  let njmax = a.njmax
+  let hScratch = scratchNoZero(hCopyBuf, 2 * nv * nvPad)
+  let hLocal = hScratch
+  let factorPtr = at(hScratch, nv * nvPad)
+  let fltLocal = scratchNoZero(solverFltBuf, 2 * njmax + 3 * nv)
+  let jarefL = fltLocal
+  let jvL = at(fltLocal, njmax)
+  let searchL = at(fltLocal, 2 * njmax)
+  let mvL = at(fltLocal, 2 * njmax + nv)
+  let gradL = at(fltLocal, 2 * njmax + 2 * nv)
+  let quadChangedL = scratchIntNoZero(solverIntBuf, njmax)
+
+  while true:
+    let w = claimTask()
+    if w >= a.nworld:
+      break
+    newtonSolveSparseWorld(
+      w, nv, nvPad, njmax, a.nC, a.jNnz, a.optIterations, a.lsIterations,
+      a.groupsPerWorld, a.slotsPerWorld,
+      a.nTol, a.nLsTol, a.nMeaninertia,
+      a.qfrcSmoothStride, a.qaccSmoothStride, a.qaccWarmstartStride,
+      a.qaccStride, a.qfrcConstraintStride, a.maStride,
+      a.warmstart,
+      a.optTolerance, a.optLsTolerance, a.statMeaninertia,
+      a.mColind, a.mHinitI, a.mMulmRowadr, a.mMulmCol, a.mMulmMadr,
+      a.ne, a.nf, a.nefc, a.solverNiter, a.overflow,
+      a.jtdajAdr, a.jtdajNrow, a.jtdajNblock, a.jRowadr, a.jRownnz, a.jColind,
+      a.M, a.qfrcSmooth, a.qaccSmooth, a.qaccWarmstart, a.qacc, a.qfrcConstraint,
+      a.efcJ, a.efcD, a.efcAref, a.efcFrictionloss, a.efcForce, a.efcMa,
+      a.efcState,
+      hLocal, factorPtr, jarefL, jvL, searchL, mvL, gradL, quadChangedL,
+    )
+
+proc newtonSolveSparseExact*(
+  nworld, nv, nvPad, njmax, nC, jNnz, optIterations, lsIterations, warmstart: int,
+  groupsPerWorld, slotsPerWorld: int,
+  nTol, nLsTol, nMeaninertia: int,
+  qfrcSmoothStride, qaccSmoothStride, qaccWarmstartStride, qaccStride, qfrcConstraintStride, maStride: int,
+  optTolerance, optLsTolerance, statMeaninertia: uint64,
+  mColind, mHinitI, mMulmRowadr, mMulmCol, mMulmMadr: uint64,
+  ne, nf, nefc, solverNiter, overflow: uint64,
+  jtdajAdr, jtdajNrow, jtdajNblock, jRowadr, jRownnz, jColind: uint64,
+  M, qfrcSmooth, qaccSmooth, qaccWarmstart, qacc, qfrcConstraint: uint64,
+  efcJ, efcD, efcAref, efcFrictionloss, efcForce, efcMa, efcState: uint64,
+): void {.exportpy: "newton_solve_sparse_exact".} =
+  var args = NewtonSparseExactArgs(
+    nworld: nworld, nv: nv, nvPad: nvPad, njmax: njmax, nC: nC, jNnz: jNnz,
+    optIterations: optIterations, lsIterations: lsIterations,
+    groupsPerWorld: groupsPerWorld, slotsPerWorld: slotsPerWorld,
+    nTol: nTol, nLsTol: nLsTol, nMeaninertia: nMeaninertia,
+    qfrcSmoothStride: qfrcSmoothStride, qaccSmoothStride: qaccSmoothStride,
+    qaccWarmstartStride: qaccWarmstartStride, qaccStride: qaccStride,
+    qfrcConstraintStride: qfrcConstraintStride, maStride: maStride,
+    warmstart: warmstart != 0,
+    optTolerance: toPtr[float32](optTolerance), optLsTolerance: toPtr[float32](optLsTolerance),
+    statMeaninertia: toPtr[float32](statMeaninertia),
+    mColind: toPtr[int32](mColind), mHinitI: toPtr[int32](mHinitI),
+    mMulmRowadr: toPtr[int32](mMulmRowadr), mMulmCol: toPtr[int32](mMulmCol),
+    mMulmMadr: toPtr[int32](mMulmMadr),
+    ne: toPtr[int32](ne), nf: toPtr[int32](nf), nefc: toPtr[int32](nefc),
+    solverNiter: toPtr[int32](solverNiter), overflow: toPtr[int32](overflow),
+    jtdajAdr: toPtr[int32](jtdajAdr), jtdajNrow: toPtr[int32](jtdajNrow),
+    jtdajNblock: toPtr[int32](jtdajNblock),
+    jRowadr: toPtr[int32](jRowadr), jRownnz: toPtr[int32](jRownnz),
+    jColind: toPtr[int32](jColind),
+    M: toPtr[float32](M), qfrcSmooth: toPtr[float32](qfrcSmooth),
+    qaccSmooth: toPtr[float32](qaccSmooth), qaccWarmstart: toPtr[float32](qaccWarmstart),
+    qacc: toPtr[float32](qacc), qfrcConstraint: toPtr[float32](qfrcConstraint),
+    efcJ: toPtr[float32](efcJ), efcD: toPtr[float32](efcD), efcAref: toPtr[float32](efcAref),
+    efcFrictionloss: toPtr[float32](efcFrictionloss), efcForce: toPtr[float32](efcForce),
+    efcMa: toPtr[float32](efcMa), efcState: toPtr[int32](efcState),
+  )
+  runJob(newtonSparseExactWorker, addr args, nworld)
+
+
+# ==============================================================================
+# Fused single-pass L1-resident Euler step (dense & sparse models).
+# ==============================================================================
+
+const
+  ML_TIMESTEP = 0
+  ML_GRAVITY = 1
+  ML_TOLERANCE = 2
+  ML_LS_TOLERANCE = 3
+  ML_IMPRATIO = 4
+  ML_MEANINERTIA = 5
+  ML_QPOS0 = 6
+  ML_BODY_POS = 7
+  ML_BODY_QUAT = 8
+  ML_BODY_IPOS = 9
+  ML_BODY_IQUAT = 10
+  ML_BODY_MASS = 11
+  ML_BODY_INERTIA = 12
+  ML_BODY_SUBTREEMASS = 13
+  ML_BODY_INVWEIGHT0 = 14
+  ML_BODY_GRAVCOMP = 15
+  ML_JNT_POS = 16
+  ML_JNT_AXIS = 17
+  ML_JNT_STIFFNESS = 18
+  ML_JNT_STIFFPOLY = 19
+  ML_JNT_SOLREF = 20
+  ML_JNT_SOLIMP = 21
+  ML_JNT_RANGE = 22
+  ML_JNT_MARGIN = 23
+  ML_JNT_ACTFRCRANGE = 24
+  ML_QPOS_SPRING = 25
+  ML_DOF_ARMATURE = 26
+  ML_DOF_DAMPING = 27
+  ML_DOF_DAMPPOLY = 28
+  ML_DOF_SOLREF = 29
+  ML_DOF_SOLIMP = 30
+  ML_DOF_FRICTIONLOSS = 31
+  ML_DOF_INVWEIGHT0 = 32
+  ML_GEOM_POS = 33
+  ML_GEOM_QUAT = 34
+  ML_GEOM_SIZE = 35
+  ML_GEOM_AABB = 36
+  ML_GEOM_RBOUND = 37
+  ML_GEOM_MARGIN = 38
+  ML_GEOM_GAP = 39
+  ML_GEOM_SOLMIX = 40
+  ML_GEOM_SOLREF = 41
+  ML_GEOM_SOLIMP = 42
+  ML_GEOM_FRICTION = 43
+  ML_GEOM_ADHESION = 44
+  ML_GEOM_DATAID = 45
+  ML_SITE_POS = 46
+  ML_SITE_QUAT = 47
+  ML_CAM_POS = 48
+  ML_CAM_QUAT = 49
+  ML_CAM_POSCOM0 = 50
+  ML_CAM_POS0 = 51
+  ML_CAM_MAT0 = 52
+  ML_LIGHT_POS = 53
+  ML_LIGHT_DIR = 54
+  ML_LIGHT_POSCOM0 = 55
+  ML_LIGHT_POS0 = 56
+  ML_LIGHT_DIR0 = 57
+  ML_PAIR_SOLREF = 58
+  ML_PAIR_SOLREFFRICTION = 59
+  ML_PAIR_SOLIMP = 60
+  ML_PAIR_MARGIN = 61
+  ML_PAIR_GAP = 62
+  ML_PAIR_ADHESION = 63
+  ML_PAIR_FRICTION = 64
+  ML_ACT_GEAR = 65
+  ML_ACT_CTRLRANGE = 66
+  ML_ACT_GAINPRM = 67
+  ML_ACT_BIASPRM = 68
+  ML_ACT_FORCERANGE = 69
+
+  StepFlagSparse = 1'i64
+  StepFlagCollision = 2'i64
+  StepFlagCheckMesh = 4'i64
+  StepFlagFrictionloss = 8'i64
+  StepFlagGravcomp = 16'i64
+  StepFlagFastBp = 32'i64
+  StepFlagTreeSkip = 64'i64
+  StepFlagModelWorldsOne = 128'i64
+
+  DisableConstraint = 1'i64
+  DisableFrictionloss = 4'i64
+  DisableLimit = 8'i64
+  DisableContact = 16'i64
+  DisableSpring = 32'i64
+  DisableDamper = 64'i64
+  DisableGravity = 128'i64
+  DisableClampctrl = 256'i64
+  DisableWarmstart = 512'i64
+  DisableActuation = 2048'i64
+  DisableEulerdamp = 32768'i64
+  EnableEnergy = 2'i64
+
+  CamLightTrack = 1'i32
+  CamLightTrackCom = 2'i32
+  CamLightTargetBody = 3'i32
+  CamLightTargetBodyCom = 4'i32
+
+  ConstraintFrictionDof = 1'i32
+  ConstraintLimitJoint = 3'i32
+  QLdBlockCompact = -2'i32
+
+  FusedConFltStride = 31  # dist 1, pos 3, frame 9, margin 1, gap 1, friction 5, solref 2, solreffriction 2, solimp 5, adhesion 1, origIdx 1
+  FusedConIntStride = 5   # condim, geom1, geom2, contactType, efcBase
+
+type
+  StepEulerDesc = object
+    nworld, nq, nv, nvPad, nu, nbody, njnt, ngeom, nsite, ncam, nlight: int64
+    nbranch, nlevels, nmocap, nC, npair, nxnPairs: int64
+    naconmax, njmax, njmaxNnz, nmaxdim, qldLen, nsensor: int64
+    optIterations, lsIterations, disableflags, enableflags, bpFilter, flagsBits: int64
+    nLimitSh, nMtiles, groupsPerWorld, slotsPerWorld, ntree: int64
+
+    qposStride, qvelStride, qaccStride, qaccWarmstartStride, qaccSmoothStride: int64
+    qfrcSmoothStride, qfrcConstraintStride, qfrcPassiveStride, qfrcSpringStride, qfrcDamperStride: int64
+    qfrcGravcompStride, qfrcBiasStride, qfrcActuatorStride, qfrcAppliedStride, xfrcAppliedStride: int64
+    ctrlWorlds, ctrlStride, maStride, isdofStride: int64
+
+    mLayoutsPtr: uint64
+    pairBoundSqPtr, pairPlaneMaxzPtr, pairSkipRunPtr, pairTree12Ptr, geomTreeidPtr: uint64
+    bodyAncAdrPtr, bodyAncIdxPtr, tileMetaPtr, tileAdrsPtr, tileElemidsPtr, tileNzAdrPtr, tileNzPairPtr: uint64
+
+    optTimestep, optGravity, optTolerance, optLsTolerance, optImpratioInvsqrt, statMeaninertia: uint64
+    qpos0, bodyParentid, bodyMocapid, bodyJntnum, bodyJntadr, bodyDofnum, bodyDofadr: uint64
+    bodyRootid, bodyWeldid, bodyPos, bodyQuat, bodyIpos, bodyIquat: uint64
+    bodyMass, bodyInertia, bodySubtreemass, bodyInvweight0, bodyGravcomp, bodyIsdofancestor: uint64
+    bodyBranches, bodyBranchStart, bodyTree, treeOffsets: uint64
+    jntType, jntQposadr, jntDofadr, jntBodyid, jntPos, jntAxis: uint64
+    jntStiffness, jntStiffnessPoly, jntSolref, jntSolimp, jntRange, jntMargin, jntLimitedShAdr: uint64
+    jntActgravcomp, jntActfrclimited, jntActfrcrange, qposSpring: uint64
+    dofBodyid, dofParentid, dofJntid, dofArmature, dofDamping, dofDampingPoly: uint64
+    dofSolref, dofSolimp, dofFrictionloss, dofInvweight0: uint64
+    geomType, geomBodyid, geomDataid, geomCondim, geomPriority: uint64
+    geomPos, geomQuat, geomSize, geomAabb, geomRbound, geomMargin, geomGap: uint64
+    geomSolmix, geomSolref, geomSolimp, geomFriction, geomAdhesion: uint64
+    siteBodyid, sitePos, siteQuat: uint64
+    camMode, camBodyid, camTargetbodyid, camPos, camQuat, camPoscom0, camPos0, camMat0: uint64
+    lightMode, lightBodyid, lightTargetbodyid, lightPos, lightDir, lightPoscom0, lightPos0, lightDir0: uint64
+    nxnPair, nxnPairid, pairDim, pairSolref, pairSolreffriction, pairSolimp: uint64
+    pairMargin, pairGap, pairAdhesion, pairFriction: uint64
+    actuatorTrnid, actuatorCtrladr, actuatorCtrllimited, actuatorForcelimited: uint64
+    actuatorGaintype, actuatorBiastype, actuatorGear, actuatorCtrlrange: uint64
+    actuatorGainprm, actuatorBiasprm, actuatorForcerange: uint64
+    mRownnz, mRowadr, mColind, mHinitI, mMulmRowadr, mMulmCol, mMulmMadr, qldBlockAdr: uint64
+
+    qpos, qvel, qacc, qaccWarmstart, qaccSmooth: uint64
+    qfrcSmooth, qfrcConstraint, qfrcPassive, qfrcSpring, qfrcDamper: uint64
+    qfrcGravcomp, qfrcBias, qfrcActuator, qfrcApplied, xfrcApplied, ctrl: uint64
+    mocapPos, mocapQuat, xpos, xquat, xanchor, xaxis, xmat, xipos, ximat: uint64
+    geomXpos, geomXmat, siteXpos, siteXmat, camXpos, camXmat, lightXpos, lightXdir: uint64
+    subtreeCom, cinert, cdof, crb, M, qLD, qLDiagInv, cvel, cdofDot, cacc, cfrcInt: uint64
+    actuatorLength, actuatorMoment, momentRownnz, momentRowadr, momentColind, actuatorVelocity, actuatorForce: uint64
+    sensordata, energy, time, overflow, solverNiter: uint64
+    ncollision, nacon: uint64
+    contactDist, contactPos, contactFrame, contactIncludemargin, contactFriction: uint64
+    contactSolref, contactSolreffriction, contactSolimp, contactAdhesion: uint64
+    contactDim, contactGeom, contactEfcAddress, contactWorldid, contactType, contactGeomCollisionId: uint64
+    ne, nf, nl, nefc: uint64
+    efcType, efcId, efcPos, efcMargin, efcD, efcVel, efcAref, efcFrictionloss: uint64
+    efcForce, efcMa, efcState, efcJ, efcJqvel, efcJRownnz, efcJRowadr, efcJColind: uint64
+    efcJtdajAdr, efcJtdajNrow, efcJtdajNblock: uint64
+
+  StepRunCtx = object
+    d: ptr StepEulerDesc
+    conCap: int
+    arenaCap: int
+    needBackup: bool
+    fromConstraintOnly: bool
+    firstOverflowWorld: int
+    conFbuf: ptr UncheckedArray[float32]
+    conIbuf: ptr UncheckedArray[int32]
+    wNcoll, wNcon, wMaxCon, wConBase, wArenaOff: ptr UncheckedArray[int32]
+    backupFlt: ptr UncheckedArray[float32]
+    backupOvf: ptr UncheckedArray[int32]
+    arenaUsed: Atomic[int]
+    capExceeded: Atomic[int]
+
+var
+  stepConFbuf: seq[float32]
+  stepConIbuf: seq[int32]
+  stepWorldMeta: seq[int32]
+  stepBackupFlt: seq[float32]
+  stepBackupOvf: seq[int32]
+  stepThreadFlt {.threadvar.}: seq[float32]
+  stepThreadInt {.threadvar.}: seq[int32]
+
+proc stepEulerDescSize*(): int {.exportpy: "step_euler_desc_size".} =
+  sizeof(StepEulerDesc)
+
+func mRow(d: ptr StepEulerDesc, slot, w: int): int {.inline.} =
+  if (d.flagsBits and StepFlagModelWorldsOne) != 0:
+    return 0
+  let lay = toPtr[int32](d.mLayoutsPtr)
+  let lead = int(lay[slot * 2])
+  let stride = int(lay[slot * 2 + 1])
+  (w mod lead) * stride
+
+func mLead(d: ptr StepEulerDesc, slot: int): int {.inline.} =
+  if (d.flagsBits and StepFlagModelWorldsOne) != 0:
+    return 1
+  int(toPtr[int32](d.mLayoutsPtr)[slot * 2])
+
+func polyForceDeriv(linear, p0, p1, x: float32, flgOdd: bool): float32 {.inline.} =
+  let xv = if flgOdd: abs(x) else: x
+  var res = linear
+  res += 2.0'f32 * p0 * xv
+  res += 3.0'f32 * p1 * xv * xv
+  res
+
+proc stepFactorSolveTiles(
+  d: ptr StepEulerDesc, w: int,
+  mIn, yIn: ptr UncheckedArray[float32], yStride: int,
+  lOut, dOut, xOut: ptr UncheckedArray[float32], lStride, dStride, xStride: int,
+  bxScratch: ptr UncheckedArray[float32],
+  rowEndOut: ptr UncheckedArray[int32],
+  writeQld: bool = false,
+): bool {.inline.} =
+  ## Factors M_tiles and solves M x = y; returns true if bxScratch + rowEndOut hold a single full nv x nv factor.
+  let nMtiles = int(d.nMtiles)
+  if nMtiles == 0:
+    return false
+  let nC = int(d.nC)
+  let mOff = w * nC
+  let yOff = w * yStride
+  let xOff = w * xStride
+  let lOff = w * lStride
+  let dOff = w * dStride
+  let tileMeta = toPtr[int32](d.tileMetaPtr)
+  let tileAdrs = toPtr[int32](d.tileAdrsPtr)
+  let tileNzAdr = toPtr[int32](d.tileNzAdrPtr)
+  let tileNzPair = toPtr[int32](d.tileNzPairPtr)
+  let qldBlockAdr = toPtr[int32](d.qldBlockAdr)
+  let mRowadr = toPtr[int32](d.mRowadr)
+  var globalBlk = 0
+  var singleFull = false
+
+  for t in 0 ..< nMtiles:
+    let size = int(tileMeta[t * 4 + 0])
+    let nblks = int(tileMeta[t * 4 + 1])
+    let adrBase = int(tileMeta[t * 4 + 2])
+    let elemBase = int(tileMeta[t * 4 + 3])
+    let area = size * size
+    if elemBase >= 0:
+      for blk in 0 ..< nblks:
+        let start = int(tileAdrs[adrBase + blk])
+        zeroMem(bxScratch, area * sizeof(float32))
+        let nzStart = int(tileNzAdr[globalBlk])
+        let nzEnd = int(tileNzAdr[globalBlk + 1])
+        inc globalBlk
+        for p in nzStart ..< nzEnd:
+          let pos = int(tileNzPair[p * 2])
+          let idx = int(tileNzPair[p * 2 + 1])
+          bxScratch[pos] = mIn[mOff + idx]
+        choleskyFactorizeEnv(bxScratch, size, size, rowEndOut)
+        if writeQld:
+          let fAdr = lOff + int(qldBlockAdr[start])
+          copyMem(addr lOut[fAdr], addr bxScratch[0], area * sizeof(float32))
+        let xw = at(xOut, xOff + start)
+        for i in 0 ..< size:
+          xw[i] = yIn[yOff + start + i]
+        choleskySolveEnv(bxScratch, size, size, xw, rowEndOut)
+        if nMtiles == 1 and nblks == 1 and size == int(d.nv) and start == 0:
+          singleFull = true
+    else:
+      globalBlk += nblks
+      for blk in 0 ..< nblks:
+        let start = int(tileAdrs[adrBase + blk])
+        let matAdr = mOff + int(mRowadr[start])
+        let fAdr = int(qldBlockAdr[start])
+        if fAdr == QLdBlockCompact:
+          for i in 0 ..< size:
+            let inv = 1.0'f32 / mIn[matAdr + i]
+            dOut[dOff + start + i] = inv
+            xOut[xOff + start + i] = inv * yIn[yOff + start + i]
+        else:
+          let lBase = lOff + fAdr
+          for i in 0 ..< size:
+            var diagVal = mIn[matAdr + (i * (i + 1)) div 2 + i]
+            var rhsVal = yIn[yOff + start + i]
+            for k in 0 ..< i:
+              let fac = lOut[lBase + k * size + i]
+              diagVal -= fac * fac
+              rhsVal -= fac * xOut[xOff + start + k]
+            let diagFac = sqrt(diagVal)
+            lOut[lBase + i * size + i] = diagFac
+            let diagInv = 1.0'f32 / diagFac
+            xOut[xOff + start + i] = rhsVal * diagInv
+            for j in (i + 1) ..< size:
+              var val = mIn[matAdr + (j * (j + 1)) div 2 + i]
+              for k in 0 ..< i:
+                val -= lOut[lBase + k * size + i] * lOut[lBase + k * size + j]
+              lOut[lBase + i * size + j] = val * diagInv
+          for i in countdown(size - 1, 0):
+            var val = xOut[xOff + start + i]
+            for k in (i + 1) ..< size:
+              val -= lOut[lBase + i * size + k] * xOut[xOff + start + k]
+            xOut[xOff + start + i] = val / lOut[lBase + i * size + i]
+  singleFull
+
+proc stepCamlightWorld(d: ptr StepEulerDesc, w: int) {.inline.} =
+  let ncam = int(d.ncam)
+  let nlight = int(d.nlight)
+  if ncam == 0 and nlight == 0:
+    return
+  let nbody = int(d.nbody)
+  let xpos = toPtr[float32](d.xpos)
+  let xquat = toPtr[float32](d.xquat)
+  let subtreeCom = toPtr[float32](d.subtreeCom)
+
+  if ncam > 0:
+    let camMode = toPtr[int32](d.camMode)
+    let camBodyid = toPtr[int32](d.camBodyid)
+    let camTargetbodyid = toPtr[int32](d.camTargetbodyid)
+    let camPos = toPtr[float32](d.camPos)
+    let camQuat = toPtr[float32](d.camQuat)
+    let camPoscom0 = toPtr[float32](d.camPoscom0)
+    let camPos0 = toPtr[float32](d.camPos0)
+    let camMat0 = toPtr[float32](d.camMat0)
+    let camXpos = toPtr[float32](d.camXpos)
+    let camXmat = toPtr[float32](d.camXmat)
+    let cpRow = mRow(d, ML_CAM_POS, w)
+    let cqRow = mRow(d, ML_CAM_QUAT, w)
+    let cpcRow = mRow(d, ML_CAM_POSCOM0, w)
+    let cp0Row = mRow(d, ML_CAM_POS0, w)
+    let cm0Row = mRow(d, ML_CAM_MAT0, w)
+
+    for c in 0 ..< ncam:
+      let mode = camMode[c]
+      let bid = int(camBodyid[c])
+      let tid = int(camTargetbodyid[c])
+      let isTarget = mode == CamLightTargetBody or mode == CamLightTargetBodyCom
+      let invalidTarget = isTarget and tid < 0
+      let cxo = (w * ncam + c) * 3
+      let cmo = (w * ncam + c) * 9
+      if invalidTarget or (mode != CamLightTrack and mode != CamLightTrackCom and not isTarget):
+        let bp = kgVec3(xpos, (w * nbody + bid) * 3)
+        let bq = kgQuat(xquat, (w * nbody + bid) * 4)
+        let cp = vadd(bp, rotVecQuat(kgVec3(camPos, cpRow + c * 3), bq))
+        let cm = quatToMat(mulQuat(bq, kgQuat(camQuat, cqRow + c * 4)))
+        camXpos[cxo] = cp[0]; camXpos[cxo + 1] = cp[1]; camXpos[cxo + 2] = cp[2]
+        for k in 0 ..< 9: camXmat[cmo + k] = cm[k]
+      elif mode == CamLightTrack:
+        let bp = kgVec3(xpos, (w * nbody + bid) * 3)
+        let cp0 = kgVec3(camPos0, cp0Row + c * 3)
+        camXpos[cxo] = bp[0] + cp0[0]; camXpos[cxo + 1] = bp[1] + cp0[1]; camXpos[cxo + 2] = bp[2] + cp0[2]
+        for k in 0 ..< 9: camXmat[cmo + k] = camMat0[cm0Row + c * 9 + k]
+      elif mode == CamLightTrackCom:
+        let sc = kgVec3(subtreeCom, (w * nbody + bid) * 3)
+        let cpc = kgVec3(camPoscom0, cpcRow + c * 3)
+        camXpos[cxo] = sc[0] + cpc[0]; camXpos[cxo + 1] = sc[1] + cpc[1]; camXpos[cxo + 2] = sc[2] + cpc[2]
+        for k in 0 ..< 9: camXmat[cmo + k] = camMat0[cm0Row + c * 9 + k]
+      else:
+        let bp = kgVec3(xpos, (w * nbody + bid) * 3)
+        let bq = kgQuat(xquat, (w * nbody + bid) * 4)
+        let cp = vadd(bp, rotVecQuat(kgVec3(camPos, cpRow + c * 3), bq))
+        camXpos[cxo] = cp[0]; camXpos[cxo + 1] = cp[1]; camXpos[cxo + 2] = cp[2]
+        let tpos =
+          if mode == CamLightTargetBodyCom: kgVec3(subtreeCom, (w * nbody + tid) * 3)
+          else: kgVec3(xpos, (w * nbody + tid) * 3)
+        let mat3 = npNormalize(cp - tpos)
+        let mat1 = npNormalize(npCross(Vec3f([0.0'f32, 0.0'f32, 1.0'f32]), mat3))
+        let mat2 = npNormalize(npCross(mat3, mat1))
+        camXmat[cmo + 0] = mat1[0]; camXmat[cmo + 1] = mat2[0]; camXmat[cmo + 2] = mat3[0]
+        camXmat[cmo + 3] = mat1[1]; camXmat[cmo + 4] = mat2[1]; camXmat[cmo + 5] = mat3[1]
+        camXmat[cmo + 6] = mat1[2]; camXmat[cmo + 7] = mat2[2]; camXmat[cmo + 8] = mat3[2]
+
+  if nlight > 0:
+    let lightMode = toPtr[int32](d.lightMode)
+    let lightBodyid = toPtr[int32](d.lightBodyid)
+    let lightTargetbodyid = toPtr[int32](d.lightTargetbodyid)
+    let lightPos = toPtr[float32](d.lightPos)
+    let lightDir = toPtr[float32](d.lightDir)
+    let lightPoscom0 = toPtr[float32](d.lightPoscom0)
+    let lightPos0 = toPtr[float32](d.lightPos0)
+    let lightDir0 = toPtr[float32](d.lightDir0)
+    let lightXpos = toPtr[float32](d.lightXpos)
+    let lightXdir = toPtr[float32](d.lightXdir)
+    let lpRow = mRow(d, ML_LIGHT_POS, w)
+    let ldRow = mRow(d, ML_LIGHT_DIR, w)
+    let lpcRow = mRow(d, ML_LIGHT_POSCOM0, w)
+    let lp0Row = mRow(d, ML_LIGHT_POS0, w)
+    let ld0Row = mRow(d, ML_LIGHT_DIR0, w)
+
+    for l in 0 ..< nlight:
+      let mode = lightMode[l]
+      let bid = int(lightBodyid[l])
+      let tid = int(lightTargetbodyid[l])
+      let isTarget = mode == CamLightTargetBody or mode == CamLightTargetBodyCom
+      let invalidTarget = isTarget and tid < 0
+      let lxo = (w * nlight + l) * 3
+      if invalidTarget:
+        let bp = kgVec3(xpos, (w * nbody + bid) * 3)
+        let bq = kgQuat(xquat, (w * nbody + bid) * 4)
+        let lp = vadd(bp, rotVecQuat(kgVec3(lightPos, lpRow + l * 3), bq))
+        let ld = rotVecQuat(kgVec3(lightDir, ldRow + l * 3), bq)
+        lightXpos[lxo] = lp[0]; lightXpos[lxo + 1] = lp[1]; lightXpos[lxo + 2] = lp[2]
+        lightXdir[lxo] = ld[0]; lightXdir[lxo + 1] = ld[1]; lightXdir[lxo + 2] = ld[2]
+        continue
+      var ld: Vec3f
+      if mode == CamLightTrack:
+        let bp = kgVec3(xpos, (w * nbody + bid) * 3)
+        let lp0 = kgVec3(lightPos0, lp0Row + l * 3)
+        lightXpos[lxo] = bp[0] + lp0[0]; lightXpos[lxo + 1] = bp[1] + lp0[1]; lightXpos[lxo + 2] = bp[2] + lp0[2]
+        ld = kgVec3(lightDir0, ld0Row + l * 3)
+      elif mode == CamLightTrackCom:
+        let sc = kgVec3(subtreeCom, (w * nbody + bid) * 3)
+        let lpc = kgVec3(lightPoscom0, lpcRow + l * 3)
+        lightXpos[lxo] = sc[0] + lpc[0]; lightXpos[lxo + 1] = sc[1] + lpc[1]; lightXpos[lxo + 2] = sc[2] + lpc[2]
+        ld = kgVec3(lightDir0, ld0Row + l * 3)
+      elif isTarget:
+        let bp = kgVec3(xpos, (w * nbody + bid) * 3)
+        let bq = kgQuat(xquat, (w * nbody + bid) * 4)
+        let lp = vadd(bp, rotVecQuat(kgVec3(lightPos, lpRow + l * 3), bq))
+        lightXpos[lxo] = lp[0]; lightXpos[lxo + 1] = lp[1]; lightXpos[lxo + 2] = lp[2]
+        let tpos =
+          if mode == CamLightTargetBodyCom: kgVec3(subtreeCom, (w * nbody + tid) * 3)
+          else: kgVec3(xpos, (w * nbody + tid) * 3)
+        ld = tpos - lp
+      else:
+        let bp = kgVec3(xpos, (w * nbody + bid) * 3)
+        let bq = kgQuat(xquat, (w * nbody + bid) * 4)
+        let lp = vadd(bp, rotVecQuat(kgVec3(lightPos, lpRow + l * 3), bq))
+        lightXpos[lxo] = lp[0]; lightXpos[lxo + 1] = lp[1]; lightXpos[lxo + 2] = lp[2]
+        ld = rotVecQuat(kgVec3(lightDir, ldRow + l * 3), bq)
+      ld = npNormalize(ld)
+      lightXdir[lxo] = ld[0]; lightXdir[lxo + 1] = ld[1]; lightXdir[lxo + 2] = ld[2]
+
+proc stepWorldRun(
+  rc: ptr StepRunCtx, w: int, maxCollAllowed: int,
+  hLocal, factorPtr, jLocal, jarefL, jvL, searchL, mvL, gradL: ptr UncheckedArray[float32],
+  bxL, mDampL, qldScratchL, diagScratchL, qaccEulL, projL, conFL: ptr UncheckedArray[float32],
+  quadChangedL, rowNnzL, rowColsL, conIL: ptr UncheckedArray[int32],
+  treeCenterL, treeRadL: ptr UncheckedArray[float32],
+  treeOverlapL: ptr UncheckedArray[uint8],
+  countOnly: bool = false,
+) {.nimcall, gcsafe.} =
+  let d = rc.d
+  let nq = int(d.nq)
+  let nv = int(d.nv)
+  let nvPad = int(d.nvPad)
+  let nu = int(d.nu)
+  let nbody = int(d.nbody)
+  let njnt = int(d.njnt)
+  let ngeom = int(d.ngeom)
+  let nsite = int(d.nsite)
+  let nbranch = int(d.nbranch)
+  let nlevels = int(d.nlevels)
+  let nmocap = int(d.nmocap)
+  let nC = int(d.nC)
+  let npair = int(d.npair)
+  let nxnPairs = int(d.nxnPairs)
+  let njmax = int(d.njmax)
+  let njmaxNnz = int(d.njmaxNnz)
+  let qldLen = int(d.qldLen)
+  let isSparse = (d.flagsBits and StepFlagSparse) != 0
+  let disableflags = d.disableflags
+
+  let qpos = toPtr[float32](d.qpos)
+  let qvel = toPtr[float32](d.qvel)
+  let qacc = toPtr[float32](d.qacc)
+  let qaccWarmstart = toPtr[float32](d.qaccWarmstart)
+  let qaccSmooth = toPtr[float32](d.qaccSmooth)
+  let qfrcSmooth = toPtr[float32](d.qfrcSmooth)
+  let qfrcConstraint = toPtr[float32](d.qfrcConstraint)
+  let efcMa = toPtr[float32](d.efcMa)
+  let M = toPtr[float32](d.M)
+  let cdof = toPtr[float32](d.cdof)
+  let subtreeCom = toPtr[float32](d.subtreeCom)
+  let xipos = toPtr[float32](d.xipos)
+  let geomXpos = toPtr[float32](d.geomXpos)
+  let geomXmat = toPtr[float32](d.geomXmat)
+  let timeArr = toPtr[float32](d.time)
+  let overflow = toPtr[int32](d.overflow)
+
+  let qpOff = w * int(d.qposStride)
+  let qvOff = w * int(d.qvelStride)
+  let qaOff = w * int(d.qaccStride)
+
+  if not rc.fromConstraintOnly:
+    if rc.needBackup:
+      let bOff = w * (nq + 2 * nv + 1)
+      copyMem(addr rc.backupFlt[bOff], addr qpos[qpOff], nq * sizeof(float32))
+      copyMem(addr rc.backupFlt[bOff + nq], addr qvel[qvOff], nv * sizeof(float32))
+      copyMem(addr rc.backupFlt[bOff + nq + nv], addr qaccWarmstart[w * int(d.qaccWarmstartStride)], nv * sizeof(float32))
+      rc.backupFlt[bOff + nq + 2 * nv] = timeArr[w]
+      rc.backupOvf[w] = overflow[w]
+
+    # 1. Kinematics: branches, bodies, geoms, sites
+    var ka = KinematicsArgs(
+      nworld: int(d.nworld), nbody: nbody, ngeom: ngeom, nsite: nsite,
+      nbranch: nbranch, njnt: njnt, nmocap: nmocap,
+      qpos0Worlds: mLead(d, ML_QPOS0), qpos0Stride: int(d.qposStride),
+      bodyPosWorlds: mLead(d, ML_BODY_POS), bodyPosStride: nbody * 3,
+      bodyQuatWorlds: mLead(d, ML_BODY_QUAT), bodyQuatStride: nbody * 4,
+      jntPosWorlds: mLead(d, ML_JNT_POS), jntPosStride: njnt * 3,
+      jntAxisWorlds: mLead(d, ML_JNT_AXIS), jntAxisStride: njnt * 3,
+      bodyIposWorlds: mLead(d, ML_BODY_IPOS), bodyIposStride: nbody * 3,
+      bodyIquatWorlds: mLead(d, ML_BODY_IQUAT), bodyIquatStride: nbody * 4,
+      geomPosWorlds: mLead(d, ML_GEOM_POS), geomPosStride: ngeom * 3,
+      geomQuatWorlds: mLead(d, ML_GEOM_QUAT), geomQuatStride: ngeom * 4,
+      sitePosWorlds: mLead(d, ML_SITE_POS), sitePosStride: nsite * 3,
+      siteQuatWorlds: mLead(d, ML_SITE_QUAT), siteQuatStride: nsite * 4,
+      qpos0: toPtr[float32](d.qpos0),
+      bodyParentid: toPtr[int32](d.bodyParentid), bodyMocapid: toPtr[int32](d.bodyMocapid),
+      bodyJntnum: toPtr[int32](d.bodyJntnum), bodyJntadr: toPtr[int32](d.bodyJntadr),
+      jntType: toPtr[int32](d.jntType), jntQposadr: toPtr[int32](d.jntQposadr),
+      bodyBranches: toPtr[int32](d.bodyBranches), bodyBranchStart: toPtr[int32](d.bodyBranchStart),
+      bodyRootid: toPtr[int32](d.bodyRootid), bodyWeldid: toPtr[int32](d.bodyWeldid),
+      geomBodyid: toPtr[int32](d.geomBodyid), siteBodyid: toPtr[int32](d.siteBodyid),
+      bodyPos: toPtr[float32](d.bodyPos), bodyQuat: toPtr[float32](d.bodyQuat),
+      jntPos: toPtr[float32](d.jntPos), jntAxis: toPtr[float32](d.jntAxis),
+      bodyIpos: toPtr[float32](d.bodyIpos), bodyIquat: toPtr[float32](d.bodyIquat),
+      geomPos: toPtr[float32](d.geomPos), geomQuat: toPtr[float32](d.geomQuat),
+      sitePos: toPtr[float32](d.sitePos), siteQuat: toPtr[float32](d.siteQuat),
+      qpos: qpos, mocapPos: toPtr[float32](d.mocapPos), mocapQuat: toPtr[float32](d.mocapQuat),
+      xpos: toPtr[float32](d.xpos), xquat: toPtr[float32](d.xquat),
+      xanchor: toPtr[float32](d.xanchor), xaxis: toPtr[float32](d.xaxis),
+      xmat: toPtr[float32](d.xmat), xipos: xipos, ximat: toPtr[float32](d.ximat),
+      geomXpos: geomXpos, geomXmat: geomXmat,
+      siteXpos: toPtr[float32](d.siteXpos), siteXmat: toPtr[float32](d.siteXmat),
+    )
+    if (d.flagsBits and StepFlagModelWorldsOne) == 0:
+      let lay = toPtr[int32](d.mLayoutsPtr)
+      ka.qpos0Stride = int(lay[ML_QPOS0 * 2 + 1])
+      ka.bodyPosStride = int(lay[ML_BODY_POS * 2 + 1])
+      ka.bodyQuatStride = int(lay[ML_BODY_QUAT * 2 + 1])
+      ka.jntPosStride = int(lay[ML_JNT_POS * 2 + 1])
+      ka.jntAxisStride = int(lay[ML_JNT_AXIS * 2 + 1])
+      ka.bodyIposStride = int(lay[ML_BODY_IPOS * 2 + 1])
+      ka.bodyIquatStride = int(lay[ML_BODY_IQUAT * 2 + 1])
+      ka.geomPosStride = int(lay[ML_GEOM_POS * 2 + 1])
+      ka.geomQuatStride = int(lay[ML_GEOM_QUAT * 2 + 1])
+      ka.sitePosStride = int(lay[ML_SITE_POS * 2 + 1])
+      ka.siteQuatStride = int(lay[ML_SITE_QUAT * 2 + 1])
+
+    # Note: kinematicsWorldBranches indexes qpos by w * qpos0Stride; keep qpos0Stride == d.qposStride when qpos0Worlds == 1
+    let origQpos0Stride = ka.qpos0Stride
+    ka.qpos0Stride = int(d.qposStride)
+    if ka.qpos0Worlds == 1:
+      kinematicsWorldBranches(addr ka, w)
+    else:
+      # rare domain-randomized qpos0 with padded qpos stride
+      let qposOff = w * int(d.qposStride)
+      let qp0Off = (w mod ka.qpos0Worlds) * origQpos0Stride
+      let bodyBranches = ka.bodyBranches
+      let bodyBranchStart = ka.bodyBranchStart
+      for branch in 0 ..< nbranch:
+        for i in int(bodyBranchStart[branch]) ..< int(bodyBranchStart[branch + 1]):
+          let bodyid = int(bodyBranches[i])
+          let jntadr0 = int(ka.bodyJntadr[bodyid])
+          let jntnum = int(ka.bodyJntnum[bodyid])
+          if jntnum == 1 and ka.jntType[jntadr0] == JointTypeFree:
+            let qadr = int(ka.jntQposadr[jntadr0])
+            let xp = kgVec3(qpos, qposOff + qadr)
+            let xq = normQuat(kgQuat(qpos, qposOff + qadr + 3))
+            let xo = (w * nbody + bodyid) * 3
+            ka.xpos[xo] = xp[0]; ka.xpos[xo + 1] = xp[1]; ka.xpos[xo + 2] = xp[2]
+            let qo = (w * nbody + bodyid) * 4
+            ka.xquat[qo] = xq[0]; ka.xquat[qo + 1] = xq[1]; ka.xquat[qo + 2] = xq[2]; ka.xquat[qo + 3] = xq[3]
+            let jo = (w * njnt + jntadr0) * 3
+            ka.xanchor[jo] = xp[0]; ka.xanchor[jo + 1] = xp[1]; ka.xanchor[jo + 2] = xp[2]
+            let jnOff = (w mod ka.jntAxisWorlds) * ka.jntAxisStride + jntadr0 * 3
+            ka.xaxis[jo] = ka.jntAxis[jnOff]; ka.xaxis[jo + 1] = ka.jntAxis[jnOff + 1]; ka.xaxis[jo + 2] = ka.jntAxis[jnOff + 2]
+            continue
+          let pid = int(ka.bodyParentid[bodyid])
+          let mocapid = int(ka.bodyMocapid[bodyid])
+          var xp: Vec3f
+          var xq: Quatf
+          if mocapid >= 0:
+            xp = kgVec3(ka.mocapPos, (w * nmocap + mocapid) * 3)
+            xq = kgQuat(ka.mocapQuat, (w * nmocap + mocapid) * 4)
+          else:
+            xp = kgVec3(ka.bodyPos, (w mod ka.bodyPosWorlds) * ka.bodyPosStride + bodyid * 3)
+            xq = kgQuat(ka.bodyQuat, (w mod ka.bodyQuatWorlds) * ka.bodyQuatStride + bodyid * 4)
+          if pid >= 0:
+            let pOff = w * nbody + pid
+            let parentQ = kgQuat(ka.xquat, pOff * 4)
+            let parentP = kgVec3(ka.xpos, pOff * 3)
+            let rot = rotVecQuat(xp, parentQ)
+            xp = Vec3f([rot[0] + parentP[0], rot[1] + parentP[1], rot[2] + parentP[2]])
+            xq = mulQuat(parentQ, xq)
+          var jntadr = jntadr0
+          for _ in 0 ..< jntnum:
+            let qadr = int(ka.jntQposadr[jntadr])
+            let jntType = ka.jntType[jntadr]
+            let jnOff = (w mod ka.jntAxisWorlds) * ka.jntAxisStride + jntadr * 3
+            let jpOff = (w mod ka.jntPosWorlds) * ka.jntPosStride + jntadr * 3
+            let jntAxis = kgVec3(ka.jntAxis, jnOff)
+            let jntPos = kgVec3(ka.jntPos, jpOff)
+            let xanchor = vadd(rotVecQuat(jntPos, xq), xp)
+            let xaxis = rotVecQuat(jntAxis, xq)
+            if jntType == JointTypeBall:
+              let qloc = normQuat(kgQuat(qpos, qposOff + qadr))
+              xq = mulQuat(xq, qloc)
+              xp = vsub(xanchor, rotVecQuat(jntPos, xq))
+            elif jntType == JointTypeSlide:
+              let disp = qpos[qposOff + qadr] - ka.qpos0[qp0Off + qadr]
+              xp = Vec3f([xp[0] + xaxis[0] * disp, xp[1] + xaxis[1] * disp, xp[2] + xaxis[2] * disp])
+            elif jntType == JointTypeHinge:
+              let qloc = axisAngleToQuat(jntAxis, qpos[qposOff + qadr] - ka.qpos0[qp0Off + qadr])
+              xq = mulQuat(xq, qloc)
+              xp = vsub(xanchor, rotVecQuat(jntPos, xq))
+            let jxOff = (w * njnt + jntadr) * 3
+            ka.xanchor[jxOff] = xanchor[0]; ka.xanchor[jxOff + 1] = xanchor[1]; ka.xanchor[jxOff + 2] = xanchor[2]
+            ka.xaxis[jxOff] = xaxis[0]; ka.xaxis[jxOff + 1] = xaxis[1]; ka.xaxis[jxOff + 2] = xaxis[2]
+            inc jntadr
+          xq = normQuat(xq)
+          let xo = (w * nbody + bodyid) * 3
+          ka.xpos[xo] = xp[0]; ka.xpos[xo + 1] = xp[1]; ka.xpos[xo + 2] = xp[2]
+          let qo = (w * nbody + bodyid) * 4
+          ka.xquat[qo] = xq[0]; ka.xquat[qo + 1] = xq[1]; ka.xquat[qo + 2] = xq[2]; ka.xquat[qo + 3] = xq[3]
+
+    kinematicsWorldBodies(addr ka, w)
+    kinematicsWorldGeoms(addr ka, w)
+    if nsite > 0:
+      kinematicsWorldSites(addr ka, w)
+
+    # 2. Subtree CoM, cinert, cdof
+    let comOff = w * nbody * 3
+    let xiOff = w * nbody * 3
+    let ximat = toPtr[float32](d.ximat)
+    let xmat = toPtr[float32](d.xmat)
+    let xanchor = toPtr[float32](d.xanchor)
+    let xaxis = toPtr[float32](d.xaxis)
+    let cinert = toPtr[float32](d.cinert)
+    let bodyMass = toPtr[float32](d.bodyMass)
+    let bodySubtreemass = toPtr[float32](d.bodySubtreemass)
+    let bodyInertia = toPtr[float32](d.bodyInertia)
+    let bodyParentid = toPtr[int32](d.bodyParentid)
+    let bodyRootid = toPtr[int32](d.bodyRootid)
+    let bodyTree = toPtr[int32](d.bodyTree)
+    let treeOffsets = toPtr[int32](d.treeOffsets)
+    let jntBodyid = toPtr[int32](d.jntBodyid)
+    let jntDofadr = toPtr[int32](d.jntDofadr)
+    let jntType = toPtr[int32](d.jntType)
+    let massRow = mRow(d, ML_BODY_MASS, w)
+    let smRow = mRow(d, ML_BODY_SUBTREEMASS, w)
+    let inertRow = mRow(d, ML_BODY_INERTIA, w)
+
+    for b in 0 ..< nbody:
+      let mass = bodyMass[massRow + b]
+      for c in 0 ..< 3:
+        subtreeCom[comOff + b * 3 + c] = xipos[xiOff + b * 3 + c] * mass
+
+    for level in countdown(nlevels - 1, 0):
+      for idx in int(treeOffsets[level]) ..< int(treeOffsets[level + 1]):
+        let b = int(bodyTree[idx])
+        if b == 0:
+          continue
+        let p = int(bodyParentid[b])
+        for c in 0 ..< 3:
+          subtreeCom[comOff + p * 3 + c] += subtreeCom[comOff + b * 3 + c]
+
+    for b in 0 ..< nbody:
+      let mass = bodySubtreemass[smRow + b]
+      if mass != 0.0'f32:
+        for c in 0 ..< 3:
+          subtreeCom[comOff + b * 3 + c] /= mass
+
+    for b in 0 ..< nbody:
+      let iOff = inertRow + b * 3
+      let memOff = (w * nbody + b) * 9
+      let m0 = ximat[memOff]; let m1 = ximat[memOff + 1]; let m2 = ximat[memOff + 2]
+      let m3 = ximat[memOff + 3]; let m4 = ximat[memOff + 4]; let m5 = ximat[memOff + 5]
+      let m6 = ximat[memOff + 6]; let m7 = ximat[memOff + 7]; let m8 = ximat[memOff + 8]
+      let d0 = bodyInertia[iOff]; let d1 = bodyInertia[iOff + 1]; let d2 = bodyInertia[iOff + 2]
+      let mass = bodyMass[massRow + b]
+      let root = int(bodyRootid[b])
+      let dif0 = xipos[xiOff + b * 3] - subtreeCom[comOff + root * 3]
+      let dif1 = xipos[xiOff + b * 3 + 1] - subtreeCom[comOff + root * 3 + 1]
+      let dif2 = xipos[xiOff + b * 3 + 2] - subtreeCom[comOff + root * 3 + 2]
+      let a00 = fma32(m0, d0, 0.0'f32); let a01 = fma32(m1, d1, 0.0'f32); let a02 = fma32(m2, d2, 0.0'f32)
+      let a10 = fma32(m3, d0, 0.0'f32); let a11 = fma32(m4, d1, 0.0'f32); let a12 = fma32(m5, d2, 0.0'f32)
+      let a20 = fma32(m6, d0, 0.0'f32); let a21 = fma32(m7, d1, 0.0'f32); let a22 = fma32(m8, d2, 0.0'f32)
+      var res: array[10, float32]
+      res[0] = fma32(a02, m2, fma32(a01, m1, fma32(a00, m0, 0.0'f32)))
+      res[1] = fma32(a12, m5, fma32(a11, m4, fma32(a10, m3, 0.0'f32)))
+      res[2] = fma32(a22, m8, fma32(a21, m7, fma32(a20, m6, 0.0'f32)))
+      res[3] = fma32(a02, m5, fma32(a01, m4, fma32(a00, m3, 0.0'f32)))
+      res[4] = fma32(a02, m8, fma32(a01, m7, fma32(a00, m6, 0.0'f32)))
+      res[5] = fma32(a12, m8, fma32(a11, m7, fma32(a10, m6, 0.0'f32)))
+      res[0] += mass * (dif1 * dif1 + dif2 * dif2)
+      res[1] += mass * (dif0 * dif0 + dif2 * dif2)
+      res[2] += mass * (dif0 * dif0 + dif1 * dif1)
+      res[3] -= mass * dif0 * dif1
+      res[4] -= mass * dif0 * dif2
+      res[5] -= mass * dif1 * dif2
+      res[6] = mass * dif0; res[7] = mass * dif1; res[8] = mass * dif2; res[9] = mass
+      let ciOff = (w * nbody + b) * 10
+      for c in 0 ..< 10:
+        cinert[ciOff + c] = res[c]
+
+    for j in 0 ..< njnt:
+      let bodyid = int(jntBodyid[j])
+      let dofid = int(jntDofadr[j])
+      let axisOff = (w * njnt + j) * 3
+      let xax0 = xaxis[axisOff]; let xax1 = xaxis[axisOff + 1]; let xax2 = xaxis[axisOff + 2]
+      let memOff = (w * nbody + bodyid) * 9
+      let row0 = [xmat[memOff], xmat[memOff + 3], xmat[memOff + 6]]
+      let row1 = [xmat[memOff + 1], xmat[memOff + 4], xmat[memOff + 7]]
+      let row2 = [xmat[memOff + 2], xmat[memOff + 5], xmat[memOff + 8]]
+      let root = int(bodyRootid[bodyid])
+      let off0 = subtreeCom[comOff + root * 3] - xanchor[axisOff]
+      let off1 = subtreeCom[comOff + root * 3 + 1] - xanchor[axisOff + 1]
+      let off2 = subtreeCom[comOff + root * 3 + 2] - xanchor[axisOff + 2]
+      let cdo = (w * nv + dofid) * 6
+      let jt = jntType[j]
+      if jt == JointTypeFree:
+        for i in 0 ..< 3:
+          let base = cdo + i * 6
+          for c in 0 ..< 6: cdof[base + c] = 0.0'f32
+          cdof[base + 3 + i] = 1.0'f32
+        for i in 0 ..< 3:
+          let row = if i == 0: row0 elif i == 1: row1 else: row2
+          let base = cdo + (3 + i) * 6
+          cdof[base] = row[0]; cdof[base + 1] = row[1]; cdof[base + 2] = row[2]
+          cdof[base + 3] = row[1] * off2 - row[2] * off1
+          cdof[base + 4] = row[2] * off0 - row[0] * off2
+          cdof[base + 5] = row[0] * off1 - row[1] * off0
+      elif jt == JointTypeBall:
+        for i in 0 ..< 3:
+          let row = if i == 0: row0 elif i == 1: row1 else: row2
+          let base = cdo + i * 6
+          cdof[base] = row[0]; cdof[base + 1] = row[1]; cdof[base + 2] = row[2]
+          cdof[base + 3] = row[1] * off2 - row[2] * off1
+          cdof[base + 4] = row[2] * off0 - row[0] * off2
+          cdof[base + 5] = row[0] * off1 - row[1] * off0
+      elif jt == JointTypeSlide:
+        cdof[cdo] = 0.0'f32; cdof[cdo + 1] = 0.0'f32; cdof[cdo + 2] = 0.0'f32
+        cdof[cdo + 3] = xax0; cdof[cdo + 4] = xax1; cdof[cdo + 5] = xax2
+      else:
+        cdof[cdo] = xax0; cdof[cdo + 1] = xax1; cdof[cdo + 2] = xax2
+        cdof[cdo + 3] = xax1 * off2 - xax2 * off1
+        cdof[cdo + 4] = xax2 * off0 - xax0 * off2
+        cdof[cdo + 5] = xax0 * off1 - xax1 * off0
+
+    stepCamlightWorld(d, w)
+
+    let nsensor = int(d.nsensor)
+    if nsensor > 0:
+      let sd = toPtr[float32](d.sensordata)
+      zeroMem(addr sd[w * nsensor], nsensor * sizeof(float32))
+    if (d.enableflags and EnableEnergy) == 0 and d.energy != 0:
+      let en = toPtr[float32](d.energy)
+      en[w * 2] = 0.0'f32
+      en[w * 2 + 1] = 0.0'f32
+
+    # 3. CRB & Mass Matrix M
+    let crb = toPtr[float32](d.crb)
+    let crOff = w * nbody * 10
+    copyMem(addr crb[crOff], addr cinert[crOff], nbody * 10 * sizeof(float32))
+    for level in countdown(nlevels - 1, 0):
+      for idx in int(treeOffsets[level]) ..< int(treeOffsets[level + 1]):
+        let b = int(bodyTree[idx])
+        let p = int(bodyParentid[b])
+        if p == 0:
+          continue
+        for c in 0 ..< 10:
+          crb[crOff + p * 10 + c] += crb[crOff + b * 10 + c]
+
+    let cdOff = w * nv * 6
+    let mOff = w * nC
+    let armRow = mRow(d, ML_DOF_ARMATURE, w)
+    let dofArmature = toPtr[float32](d.dofArmature)
+    let dofBodyid = toPtr[int32](d.dofBodyid)
+    let dofParentid = toPtr[int32](d.dofParentid)
+    let mRownnz = toPtr[int32](d.mRownnz)
+    let mRowadr = toPtr[int32](d.mRowadr)
+    zeroMem(addr M[mOff], nC * sizeof(float32))
+    for dof0 in 0 ..< nv:
+      let bodyid = int(dofBodyid[dof0])
+      var madrIj = int(mRowadr[dof0]) + int(mRownnz[dof0]) - 1
+      M[mOff + madrIj] = dofArmature[armRow + dof0]
+      let buf = inertVec(crb, crOff + bodyid * 10, cdof, cdOff + dof0 * 6)
+      var dofid = dof0
+      while dofid >= 0:
+        var dot = 0.0'f32
+        for c in 0 ..< 6:
+          dot += cdof[cdOff + dofid * 6 + c] * buf[c]
+        M[mOff + madrIj] += dot
+        madrIj -= 1
+        dofid = int(dofParentid[dofid])
+
+    # 4. Broadphase & Narrowphase directly into per-world L1/L2 buffer
+    var localNcoll = 0'i32
+    var localNcon = 0'i32
+    if (d.flagsBits and StepFlagCollision) != 0 and nxnPairs > 0:
+      var bpArgs = BroadphaseArgs(
+        nworld: int(d.nworld), npairs: nxnPairs, naconmax: int(d.naconmax),
+        filter: int(d.bpFilter), ngeom: ngeom,
+        rboundWorlds: mLead(d, ML_GEOM_RBOUND), marginWorlds: mLead(d, ML_GEOM_MARGIN),
+        gapWorlds: mLead(d, ML_GEOM_GAP), dataidWorlds: mLead(d, ML_GEOM_DATAID),
+        aabbWorlds: mLead(d, ML_GEOM_AABB), awakeStride: nbody,
+        checkMesh: (d.flagsBits and StepFlagCheckMesh) != 0,
+        enableSleep: false, incremental: false,
+        geomType: toPtr[int32](d.geomType), geomBodyid: toPtr[int32](d.geomBodyid),
+        geomDataid: toPtr[int32](d.geomDataid), geomAabb: toPtr[float32](d.geomAabb),
+        geomRbound: toPtr[float32](d.geomRbound), geomMargin: toPtr[float32](d.geomMargin),
+        geomGap: toPtr[float32](d.geomGap),
+        nxnPair: toPtr[int32](d.nxnPair), nxnPairid: toPtr[int32](d.nxnPairid),
+        geomXpos: geomXpos, geomXmat: geomXmat,
+      )
+      var npArgs = NpArgs(
+        nworld: int(d.nworld), ncollision: 0, naconmax: int(d.naconmax), njmax: int(d.nmaxdim),
+        ngeom: ngeom, npair: npair,
+        marginLead: mLead(d, ML_GEOM_MARGIN), gapLead: mLead(d, ML_GEOM_GAP),
+        adhesionLead: mLead(d, ML_GEOM_ADHESION), solmixLead: mLead(d, ML_GEOM_SOLMIX),
+        frictionLead: mLead(d, ML_GEOM_FRICTION), solrefLead: mLead(d, ML_GEOM_SOLREF),
+        solimpLead: mLead(d, ML_GEOM_SOLIMP), sizeLead: mLead(d, ML_GEOM_SIZE),
+        pmarginLead: mLead(d, ML_PAIR_MARGIN), pgapLead: mLead(d, ML_PAIR_GAP),
+        pfrictionLead: mLead(d, ML_PAIR_FRICTION), psolrefLead: mLead(d, ML_PAIR_SOLREF),
+        psolreffrictionLead: mLead(d, ML_PAIR_SOLREFFRICTION), psolimpLead: mLead(d, ML_PAIR_SOLIMP),
+        padhesionLead: mLead(d, ML_PAIR_ADHESION),
+        geomType: bpArgs.geomType, geomCondim: toPtr[int32](d.geomCondim),
+        geomPriority: toPtr[int32](d.geomPriority), pairDim: toPtr[int32](d.pairDim),
+        geomSolmix: toPtr[float32](d.geomSolmix), geomSolref: toPtr[float32](d.geomSolref),
+        geomSolimp: toPtr[float32](d.geomSolimp), geomFriction: toPtr[float32](d.geomFriction),
+        geomMargin: bpArgs.geomMargin, geomGap: bpArgs.geomGap,
+        geomAdhesion: toPtr[float32](d.geomAdhesion), geomSize: toPtr[float32](d.geomSize),
+        pairSolref: toPtr[float32](d.pairSolref), pairSolreffriction: toPtr[float32](d.pairSolreffriction),
+        pairSolimp: toPtr[float32](d.pairSolimp), pairMargin: toPtr[float32](d.pairMargin),
+        pairGap: toPtr[float32](d.pairGap), pairAdhesion: toPtr[float32](d.pairAdhesion),
+        pairFriction: toPtr[float32](d.pairFriction),
+        geomXpos: geomXpos, geomXmat: geomXmat,
+      )
+
+      let hasFastBp = (d.flagsBits and StepFlagFastBp) != 0
+      let hasTreeSkip = (d.flagsBits and StepFlagTreeSkip) != 0
+      let ntree = int(d.ntree)
+      let gxBase = w * ngeom * 3
+
+      if hasTreeSkip:
+        let geomTreeid = toPtr[int32](d.geomTreeidPtr)
+        for t in 0 ..< ntree:
+          treeRadL[t] = -1.0'f32
+        for g in 0 ..< ngeom:
+          let t = int(geomTreeid[g])
+          if t < 0:
+            continue
+          if treeRadL[t] < 0.0'f32:
+            treeCenterL[t * 3] = geomXpos[gxBase + g * 3]
+            treeCenterL[t * 3 + 1] = geomXpos[gxBase + g * 3 + 1]
+            treeCenterL[t * 3 + 2] = geomXpos[gxBase + g * 3 + 2]
+            treeRadL[t] = 0.0'f32
+          let dx = geomXpos[gxBase + g * 3] - treeCenterL[t * 3]
+          let dy = geomXpos[gxBase + g * 3 + 1] - treeCenterL[t * 3 + 1]
+          let dz = geomXpos[gxBase + g * 3 + 2] - treeCenterL[t * 3 + 2]
+          let r = sqrt(dx * dx + dy * dy + dz * dz) + bpArgs.geomRbound[g] + bpArgs.geomMargin[g] + bpArgs.geomGap[g]
+          if r > treeRadL[t]:
+            treeRadL[t] = r
+        for t1 in 0 ..< ntree:
+          treeOverlapL[t1 * ntree + t1] = 1'u8
+          for t2 in (t1 + 1) ..< ntree:
+            let dx = treeCenterL[t2 * 3] - treeCenterL[t1 * 3]
+            let dy = treeCenterL[t2 * 3 + 1] - treeCenterL[t1 * 3 + 1]
+            let dz = treeCenterL[t2 * 3 + 2] - treeCenterL[t1 * 3 + 2]
+            let b = treeRadL[t1] + treeRadL[t2] + 1.0e-3'f32
+            let ov = if dx * dx + dy * dy + dz * dz <= b * b: 1'u8 else: 0'u8
+            treeOverlapL[t1 * ntree + t2] = ov
+            treeOverlapL[t2 * ntree + t1] = ov
+
+      let nxnPair = bpArgs.nxnPair
+      let nxnPairid = bpArgs.nxnPairid
+      let pairBoundSq = toPtr[float32](d.pairBoundSqPtr)
+      let pairPlaneMaxz = toPtr[float32](d.pairPlaneMaxzPtr)
+      let pairSkipRun = toPtr[int32](d.pairSkipRunPtr)
+      let pairTree12 = toPtr[int32](d.pairTree12Ptr)
+      let conCap = rc.conCap
+      let fastPlaneOk = hasFastBp and (not bpArgs.checkMesh) and ((bpArgs.filter and 1) != 0)
+      let fastSphereDirect = hasFastBp and (not bpArgs.checkMesh)
+      let hasAabb = (bpArgs.filter and 4) != 0
+      let hasObb = (bpArgs.filter and 8) != 0
+
+      template emitHitPair(eIdx: int) =
+        let rawG1 = int(nxnPair[eIdx * 2])
+        let rawG2 = int(nxnPair[eIdx * 2 + 1])
+        if int(localNcoll) < maxCollAllowed:
+          let tyA = bpArgs.geomType[rawG1]
+          let tyB = bpArgs.geomType[rawG2]
+          let geoms =
+            if tyA > tyB: [int32(rawG2), int32(rawG1)]
+            else: [int32(rawG1), int32(rawG2)]
+          let pairid0 = nxnPairid[eIdx * 2]
+          let pairid1 = nxnPairid[eIdx * 2 + 1]
+          var margin, gap: float32
+          (margin, gap) = npContactMarginGap(addr npArgs, geoms, pairid0, w)
+          var condim: int32
+          var friction: array[5, float32]
+          var solref: array[2, float32]
+          var solreffriction: array[2, float32]
+          var solimp: array[5, float32]
+          var adhesion: float32
+          npContactMaterial(addr npArgs, geoms, pairid0, w, condim, friction, solref, solreffriction, solimp, adhesion)
+          let g1 = npReadGeom(addr npArgs, geoms, w, 0, npArgs.sizeLead)
+          let g2 = npReadGeom(addr npArgs, geoms, w, 1, npArgs.sizeLead)
+          let ty1 = npArgs.geomType[int(geoms[0])]
+          let ty2 = npArgs.geomType[int(geoms[1])]
+          var distArr: array[NpKmax, float32]
+          var posArr: array[NpKmax, Vec3f]
+          var frameArr: array[NpKmax, array[9, float32]]
+          let count = npPairContacts(ty1, ty2, g1, g2, margin, distArr, posArr, frameArr)
+          for ci in 0 ..< count:
+            let dist0 = distArr[ci]
+            let detected = dist0 < margin + gap
+            if (pairid0 == -2 or not detected) and pairid1 == -1:
+              continue
+            let slotL = int(localNcon)
+            inc localNcon
+            if slotL >= conCap:
+              rc.capExceeded.store(1, moRelaxed)
+              continue
+            let cf = slotL * FusedConFltStride
+            let ciOff = slotL * FusedConIntStride
+            let condimOut = if (adhesion != 0.0'f32) and (dist0 >= margin): 1'i32 else: condim
+            var cType = 0'i32
+            if pairid0 >= -1 and detected:
+              cType = cType or CtConstraint
+            if pairid1 >= 0:
+              cType = cType or CtSensor
+            conFL[cf + 0] = dist0
+            conFL[cf + 1] = posArr[ci][0]
+            conFL[cf + 2] = posArr[ci][1]
+            conFL[cf + 3] = posArr[ci][2]
+            for k in 0 ..< 9:
+              conFL[cf + 4 + k] = frameArr[ci][k]
+            conFL[cf + 13] = margin
+            conFL[cf + 14] = gap
+            for k in 0 ..< 5:
+              conFL[cf + 15 + k] = friction[k]
+            conFL[cf + 20] = solref[0]
+            conFL[cf + 21] = solref[1]
+            conFL[cf + 22] = solreffriction[0]
+            conFL[cf + 23] = solreffriction[1]
+            for k in 0 ..< 5:
+              conFL[cf + 24 + k] = solimp[k]
+            conFL[cf + 29] = adhesion
+            conFL[cf + 30] = float32(ci)
+            conIL[ciOff + 0] = condimOut
+            conIL[ciOff + 1] = geoms[0]
+            conIL[ciOff + 2] = geoms[1]
+            conIL[ciOff + 3] = cType
+            conIL[ciOff + 4] = -1'i32
+        inc localNcoll
+
+      var e = 0
+      while e < nxnPairs:
+        if hasTreeSkip:
+          let skip = int(pairSkipRun[e])
+          if skip > 0 and treeOverlapL[int(pairTree12[e])] == 0'u8:
+            e += skip
+            continue
+        if fastPlaneOk:
+          let pzMax = pairPlaneMaxz[e]
+          if pzMax > -1.0e30'f32:
+            let g2z = int(nxnPair[e * 2 + 1]) * 3 + 2
+            if geomXpos[gxBase + g2z] <= pzMax:
+              emitHitPair(e)
+            inc e
+            continue
+        if hasFastBp:
+          when defined(arm64) or defined(aarch64):
+            if e + 4 <= nxnPairs:
+              let g10 = int(nxnPair[(e + 0) * 2]) * 3; let g20 = int(nxnPair[(e + 0) * 2 + 1]) * 3
+              let g11 = int(nxnPair[(e + 1) * 2]) * 3; let g21 = int(nxnPair[(e + 1) * 2 + 1]) * 3
+              let g12 = int(nxnPair[(e + 2) * 2]) * 3; let g22 = int(nxnPair[(e + 2) * 2 + 1]) * 3
+              let g13 = int(nxnPair[(e + 3) * 2]) * 3; let g23 = int(nxnPair[(e + 3) * 2 + 1]) * 3
+              var dxArr {.align(16).}: array[4, float32]
+              var dyArr {.align(16).}: array[4, float32]
+              var dzArr {.align(16).}: array[4, float32]
+              dxArr[0] = geomXpos[gxBase + g20] - geomXpos[gxBase + g10]
+              dxArr[1] = geomXpos[gxBase + g21] - geomXpos[gxBase + g11]
+              dxArr[2] = geomXpos[gxBase + g22] - geomXpos[gxBase + g12]
+              dxArr[3] = geomXpos[gxBase + g23] - geomXpos[gxBase + g13]
+              dyArr[0] = geomXpos[gxBase + g20 + 1] - geomXpos[gxBase + g10 + 1]
+              dyArr[1] = geomXpos[gxBase + g21 + 1] - geomXpos[gxBase + g11 + 1]
+              dyArr[2] = geomXpos[gxBase + g22 + 1] - geomXpos[gxBase + g12 + 1]
+              dyArr[3] = geomXpos[gxBase + g23 + 1] - geomXpos[gxBase + g13 + 1]
+              dzArr[0] = geomXpos[gxBase + g20 + 2] - geomXpos[gxBase + g10 + 2]
+              dzArr[1] = geomXpos[gxBase + g21 + 2] - geomXpos[gxBase + g11 + 2]
+              dzArr[2] = geomXpos[gxBase + g22 + 2] - geomXpos[gxBase + g12 + 2]
+              dzArr[3] = geomXpos[gxBase + g23 + 2] - geomXpos[gxBase + g13 + 2]
+              let dxv = vld1q_f32(addr dxArr[0])
+              let dyv = vld1q_f32(addr dyArr[0])
+              let dzv = vld1q_f32(addr dzArr[0])
+              let dsq = vaddq_f32(vaddq_f32(vmulq_f32(dxv, dxv), vmulq_f32(dyv, dyv)), vmulq_f32(dzv, dzv))
+              let bsq = vld1q_f32(addr pairBoundSq[e])
+              if vmaxvq_u32(vcleq_f32(dsq, bsq)) == 0'u32:
+                e += 4
+                continue
+          let g1s = int(nxnPair[e * 2]) * 3
+          let g2s = int(nxnPair[e * 2 + 1]) * 3
+          let dxs = geomXpos[gxBase + g2s] - geomXpos[gxBase + g1s]
+          let dys = geomXpos[gxBase + g2s + 1] - geomXpos[gxBase + g1s + 1]
+          let dzs = geomXpos[gxBase + g2s + 2] - geomXpos[gxBase + g1s + 2]
+          let pbSq = pairBoundSq[e]
+          if dxs * dxs + dys * dys + dzs * dzs > pbSq:
+            inc e
+            continue
+          if fastSphereDirect and pbSq < 1.0e30'f32:
+            var boxPass = true
+            if hasAabb or hasObb:
+              let geom1 = int(nxnPair[e * 2])
+              let geom2 = int(nxnPair[e * 2 + 1])
+              let emargin1 = bpArgs.geomMargin[geom1] + bpArgs.geomGap[geom1]
+              let emargin2 = bpArgs.geomMargin[geom2] + bpArgs.geomGap[geom2]
+              let xpos1 = bpXpos(addr bpArgs, w, geom1)
+              let xpos2 = bpXpos(addr bpArgs, w, geom2)
+              let xmat1 = bpXmat(addr bpArgs, w, geom1)
+              let xmat2 = bpXmat(addr bpArgs, w, geom2)
+              let aabbId = if bpArgs.aabbWorlds == 1: 0 else: w mod bpArgs.aabbWorlds
+              let base1 = (aabbId * ngeom + geom1) * 6
+              let base2 = (aabbId * ngeom + geom2) * 6
+              let center1 = Vec3f([bpArgs.geomAabb[base1], bpArgs.geomAabb[base1 + 1], bpArgs.geomAabb[base1 + 2]])
+              let size1 = Vec3f([bpArgs.geomAabb[base1 + 3], bpArgs.geomAabb[base1 + 4], bpArgs.geomAabb[base1 + 5]])
+              let center2 = Vec3f([bpArgs.geomAabb[base2], bpArgs.geomAabb[base2 + 1], bpArgs.geomAabb[base2 + 2]])
+              let size2 = Vec3f([bpArgs.geomAabb[base2 + 3], bpArgs.geomAabb[base2 + 4], bpArgs.geomAabb[base2 + 5]])
+              if hasAabb and not bpAabbFilter(center1, center2, size1, size2, emargin1, emargin2, xpos1, xpos2, xmat1, xmat2):
+                boxPass = false
+              elif hasObb and not bpObbFilter(center1, center2, size1, size2, emargin1, emargin2, xpos1, xpos2, xmat1, xmat2):
+                boxPass = false
+            if boxPass:
+              emitHitPair(e)
+            inc e
+            continue
+
+        let geom1 = int(nxnPair[e * 2])
+        let geom2 = int(nxnPair[e * 2 + 1])
+        if bpPairPasses(addr bpArgs, w, geom1, geom2, e):
+          emitHitPair(e)
+        inc e
+
+    rc.wNcoll[w] = localNcoll
+    rc.wNcon[w] = localNcon
+    rc.wMaxCon[w] = localNcon
+    if countOnly or rc.capExceeded.load(moRelaxed) != 0:
+      return
+
+  # 5. Make Constraint (frictionloss, slide/hinge limits, contacts)
+  let neArr = toPtr[int32](d.ne)
+  let nfArr = toPtr[int32](d.nf)
+  let nlArr = toPtr[int32](d.nl)
+  let nefcArr = toPtr[int32](d.nefc)
+  let efcType = toPtr[int32](d.efcType)
+  let efcIdArr = toPtr[int32](d.efcId)
+  let efcPos = toPtr[float32](d.efcPos)
+  let efcMargin = toPtr[float32](d.efcMargin)
+  let efcD = toPtr[float32](d.efcD)
+  let efcVel = toPtr[float32](d.efcVel)
+  let efcAref = toPtr[float32](d.efcAref)
+  let efcFrictionloss = toPtr[float32](d.efcFrictionloss)
+  let efcJ = toPtr[float32](d.efcJ)
+  let efcJRownnz = toPtr[int32](d.efcJRownnz)
+  let efcJRowadr = toPtr[int32](d.efcJRowadr)
+  let efcJColind = toPtr[int32](d.efcJColind)
+  let efcJtdajAdr = toPtr[int32](d.efcJtdajAdr)
+  let efcJtdajNrow = toPtr[int32](d.efcJtdajNrow)
+  let efcJtdajNblock = toPtr[int32](d.efcJtdajNblock)
+
+  var nfCnt = 0'i32
+  var nlCnt = 0'i32
+  var nefcCnt = 0'i32
+  var jblockCnt = 0'i32
+  var efcNnzCnt = 0'i32
+  let efcOff = w * njmax
+  let jDenseWorldOff = w * njmax * nvPad
+  let jSparseWorldOff = w * njmaxNnz
+  let dt = toPtr[float32](d.optTimestep)[mRow(d, ML_TIMESTEP, w)]
+  let dis32 = int32(disableflags)
+
+  if rc.fromConstraintOnly and (d.flagsBits and StepFlagCollision) != 0:
+    let loadCon = int(rc.wMaxCon[w])
+    if loadCon > 0:
+      let aOff = int(rc.wArenaOff[w])
+      copyMem(addr conFL[0], addr rc.conFbuf[aOff * FusedConFltStride], loadCon * FusedConFltStride * sizeof(float32))
+      copyMem(addr conIL[0], addr rc.conIbuf[aOff * FusedConIntStride], loadCon * FusedConIntStride * sizeof(int32))
+
+  if (disableflags and DisableConstraint) == 0 and njmax > 0:
+    if (d.flagsBits and StepFlagFrictionloss) != 0:
+      let dofFl = toPtr[float32](d.dofFrictionloss)
+      let dofIw = toPtr[float32](d.dofInvweight0)
+      let dofSr = toPtr[float32](d.dofSolref)
+      let dofSi = toPtr[float32](d.dofSolimp)
+      let flRow = mRow(d, ML_DOF_FRICTIONLOSS, w)
+      let iwRow = mRow(d, ML_DOF_INVWEIGHT0, w)
+      let srRow = mRow(d, ML_DOF_SOLREF, w)
+      let siRow = mRow(d, ML_DOF_SOLIMP, w)
+      for dofid in 0 ..< nv:
+        let fl = dofFl[flRow + dofid]
+        if fl <= 0.0'f32:
+          continue
+        inc nfCnt
+        let efcid = int(nefcCnt)
+        inc nefcCnt
+        if efcid >= njmax:
+          continue
+        let jqv = qvel[qvOff + dofid]
+        if isSparse:
+          let jgid = int(jblockCnt)
+          inc jblockCnt
+          efcJtdajAdr[efcOff + jgid] = int32(efcid)
+          efcJtdajNrow[efcOff + jgid] = 1'i32
+          efcJRownnz[efcOff + efcid] = 1'i32
+          let radr = int(efcNnzCnt)
+          inc efcNnzCnt
+          if radr + 1 > njmaxNnz:
+            continue
+          efcJRowadr[efcOff + efcid] = int32(radr)
+          efcJColind[jSparseWorldOff + radr] = int32(dofid)
+          efcJ[jSparseWorldOff + radr] = 1.0'f32
+        else:
+          let jrOff = efcid * nvPad
+          zeroMem(addr jLocal[jrOff], nvPad * sizeof(float32))
+          jLocal[jrOff + dofid] = 1.0'f32
+          rowNnzL[efcid] = 1'i32
+          rowColsL[efcid * nv] = int32(dofid)
+        let (_, b, imp) = kbimp(dis32, dt, dofSr, srRow + dofid * 2, dofSi, siRow + dofid * 5, 0.0'f32)
+        let iw = dofIw[iwRow + dofid]
+        efcD[efcOff + efcid] = 1.0'f32 / max(iw * (1.0'f32 - imp) / imp, MjMinVal)
+        efcAref[efcOff + efcid] = -b * jqv - 0.0'f32
+        efcVel[efcOff + efcid] = jqv
+        efcPos[efcOff + efcid] = 0.0'f32
+        efcMargin[efcOff + efcid] = 0.0'f32
+        efcFrictionloss[efcOff + efcid] = fl
+        efcType[efcOff + efcid] = ConstraintFrictionDof
+        efcIdArr[efcOff + efcid] = int32(dofid)
+
+    let nLimitSh = int(d.nLimitSh)
+    if nLimitSh > 0:
+      let limAdr = toPtr[int32](d.jntLimitedShAdr)
+      let jntQposadr = toPtr[int32](d.jntQposadr)
+      let jntDofadr = toPtr[int32](d.jntDofadr)
+      let jntRange = toPtr[float32](d.jntRange)
+      let jntMargin = toPtr[float32](d.jntMargin)
+      let jntSr = toPtr[float32](d.jntSolref)
+      let jntSi = toPtr[float32](d.jntSolimp)
+      let dofIw = toPtr[float32](d.dofInvweight0)
+      let jrRow = mRow(d, ML_JNT_RANGE, w)
+      let jmRow = mRow(d, ML_JNT_MARGIN, w)
+      let srRow = mRow(d, ML_JNT_SOLREF, w)
+      let siRow = mRow(d, ML_JNT_SOLIMP, w)
+      let iwRow = mRow(d, ML_DOF_INVWEIGHT0, w)
+      for lid in 0 ..< nLimitSh:
+        let jntid = int(limAdr[lid])
+        let qp = qpos[qpOff + int(jntQposadr[jntid])]
+        let rmin = jntRange[jrRow + jntid * 2]
+        let rmax = jntRange[jrRow + jntid * 2 + 1]
+        let jmar = jntMargin[jmRow + jntid]
+        let dmin = qp - rmin
+        let dmax = rmax - qp
+        let pos = min(dmin, dmax) - jmar
+        if pos < 0.0'f32:
+          inc nlCnt
+          let efcid = int(nefcCnt)
+          inc nefcCnt
+          if efcid >= njmax:
+            continue
+          let dofadr = int(jntDofadr[jntid])
+          let jVal = if dmin < dmax: 1.0'f32 else: -1.0'f32
+          let jqv = jVal * qvel[qvOff + dofadr]
+          if isSparse:
+            let jgid = int(jblockCnt)
+            inc jblockCnt
+            efcJtdajAdr[efcOff + jgid] = int32(efcid)
+            efcJtdajNrow[efcOff + jgid] = 1'i32
+            efcJRownnz[efcOff + efcid] = 1'i32
+            let radr = int(efcNnzCnt)
+            inc efcNnzCnt
+            if radr + 1 > njmaxNnz:
+              continue
+            efcJRowadr[efcOff + efcid] = int32(radr)
+            efcJColind[jSparseWorldOff + radr] = int32(dofadr)
+            efcJ[jSparseWorldOff + radr] = jVal
+          else:
+            let jrOff = efcid * nvPad
+            zeroMem(addr jLocal[jrOff], nvPad * sizeof(float32))
+            jLocal[jrOff + dofadr] = jVal
+            rowNnzL[efcid] = 1'i32
+            rowColsL[efcid * nv] = int32(dofadr)
+          let (k, b, imp) = kbimp(dis32, dt, jntSr, srRow + jntid * 2, jntSi, siRow + jntid * 5, pos)
+          let iw = dofIw[iwRow + dofadr]
+          efcD[efcOff + efcid] = 1.0'f32 / max(iw * (1.0'f32 - imp) / imp, MjMinVal)
+          efcAref[efcOff + efcid] = -k * imp * pos - b * jqv - 0.0'f32
+          efcVel[efcOff + efcid] = jqv
+          efcPos[efcOff + efcid] = pos + jmar
+          efcMargin[efcOff + efcid] = jmar
+          efcFrictionloss[efcOff + efcid] = 0.0'f32
+          efcType[efcOff + efcid] = ConstraintLimitJoint
+          efcIdArr[efcOff + efcid] = int32(jntid)
+
+    let maxCon = int(rc.wMaxCon[w])
+    if maxCon > 0 and (disableflags and DisableContact) == 0:
+      let geomBodyid = toPtr[int32](d.geomBodyid)
+      let bodyRootid = toPtr[int32](d.bodyRootid)
+      let bodyWeldid = toPtr[int32](d.bodyWeldid)
+      let bodyDofadr = toPtr[int32](d.bodyDofadr)
+      let bodyDofnum = toPtr[int32](d.bodyDofnum)
+      let dofParentid = toPtr[int32](d.dofParentid)
+      let bodyIsdof = toPtr[int32](d.bodyIsdofancestor)
+      let isdofStride = int(d.isdofStride)
+      let bodyAncAdr = toPtr[int32](d.bodyAncAdrPtr)
+      let bodyAncIdx = toPtr[int32](d.bodyAncIdxPtr)
+      let bodyInvweight0 = toPtr[float32](d.bodyInvweight0)
+      let biwRow = mRow(d, ML_BODY_INVWEIGHT0, w)
+      let impInv = toPtr[float32](d.optImpratioInvsqrt)[mRow(d, ML_IMPRATIO, w)]
+      let comOff = w * nbody * 3
+      let cdOff = w * nv * 6
+      let nmaxdim = int(d.nmaxdim)
+
+      let jp0 = at(projL, 0 * nv)
+      let jp1 = at(projL, 1 * nv)
+      let jp2 = at(projL, 2 * nv)
+      let jr0 = at(projL, 3 * nv)
+      let jr1 = at(projL, 4 * nv)
+      let jr2 = at(projL, 5 * nv)
+
+      for lc in 0 ..< maxCon:
+        let cf = lc * FusedConFltStride
+        let ciOff = lc * FusedConIntStride
+        let cType = conIL[ciOff + 3]
+        if (cType and CtConstraint) == 0:
+          conIL[ciOff + 4] = -1'i32
+          continue
+        let condim = int(conIL[ciOff + 0])
+        let dist = conFL[cf + 0]
+        let includemargin = conFL[cf + 13]
+        let pos = dist - includemargin
+        if not (pos < 0.0'f32):
+          conIL[ciOff + 4] = -1'i32
+          continue
+        let ndim = if condim == 1: 1 else: 2 * (condim - 1)
+        let baseEfc = int(nefcCnt)
+        nefcCnt += int32(ndim)
+        conIL[ciOff + 4] = int32(baseEfc)
+        if baseEfc >= njmax:
+          continue
+
+        let g1 = int(conIL[ciOff + 1])
+        let g2 = int(conIL[ciOff + 2])
+        let b1Raw = int(geomBodyid[g1])
+        let b2Raw = int(geomBodyid[g2])
+        let cpx = conFL[cf + 1]
+        let cpy = conFL[cf + 2]
+        let cpz = conFL[cf + 3]
+        let f0x = conFL[cf + 4]; let f0y = conFL[cf + 5]; let f0z = conFL[cf + 6]
+        let f1x = conFL[cf + 7]; let f1y = conFL[cf + 8]; let f1z = conFL[cf + 9]
+        let f2x = conFL[cf + 10]; let f2y = conFL[cf + 11]; let f2z = conFL[cf + 12]
+
+        var invweight = bodyInvweight0[biwRow + b1Raw * 2] + bodyInvweight0[biwRow + b2Raw * 2]
+        if condim > 1:
+          let fri0 = conFL[cf + 15]
+          invweight = invweight + fri0 * fri0 * invweight
+          invweight = invweight * 2.0'f32 * fri0 * fri0 * impInv * impInv
+        let rowType = if condim == 1: ConstraintContactFrictionless else: ConstraintContactPyramidal
+        let (k, b, imp) = kbimp(dis32, dt, conFL, cf + 20, conFL, cf + 24, pos)
+        let rowD = 1.0'f32 / max(invweight * (1.0'f32 - imp) / imp, MjMinVal)
+        let visDims = min(min(ndim, nmaxdim), njmax - baseEfc)
+
+        if isSparse:
+          let jgid = int(jblockCnt)
+          inc jblockCnt
+          efcJtdajAdr[efcOff + jgid] = int32(baseEfc)
+          efcJtdajNrow[efcOff + jgid] = int32(min(ndim, njmax - baseEfc))
+          let bw1 = int(bodyWeldid[b1Raw])
+          let bw2 = int(bodyWeldid[b2Raw])
+          var da1 = int(bodyDofadr[bw1] + bodyDofnum[bw1] - 1)
+          var da2 = int(bodyDofadr[bw2] + bodyDofnum[bw2] - 1)
+          var rownnz = 0
+          while da1 >= 0 or da2 >= 0:
+            let da = max(da1, da2)
+            if da1 == da and da2 == da:
+              break
+            if da1 == da: da1 = int(dofParentid[da1])
+            if da2 == da: da2 = int(dofParentid[da2])
+            inc rownnz
+          let rowadrBase = int(efcNnzCnt)
+          efcNnzCnt += int32(rownnz * ndim)
+          if rowadrBase + rownnz * ndim <= njmaxNnz:
+            let r1 = int(bodyRootid[bw1]) * 3
+            let r2 = int(bodyRootid[bw2]) * 3
+            let off1x = cpx - subtreeCom[comOff + r1]; let off1y = cpy - subtreeCom[comOff + r1 + 1]; let off1z = cpz - subtreeCom[comOff + r1 + 2]
+            let off2x = cpx - subtreeCom[comOff + r2]; let off2y = cpy - subtreeCom[comOff + r2 + 1]; let off2z = cpz - subtreeCom[comOff + r2 + 2]
+            for dimid in 0 ..< visDims:
+              let efcid = baseEfc + dimid
+              let radr = rowadrBase + dimid * rownnz
+              efcJRowadr[efcOff + efcid] = int32(radr)
+              efcJRownnz[efcOff + efcid] = int32(rownnz)
+              let dimid2 = dimid div 2 + 1
+              let frii = if condim > 1: conFL[cf + 15 + dimid2 - 1] else: 0.0'f32
+              var wda1 = int(bodyDofadr[bw1] + bodyDofnum[bw1] - 1)
+              var wda2 = int(bodyDofadr[bw2] + bodyDofnum[bw2] - 1)
+              var da = max(wda1, wda2)
+              var jqv = 0.0'f32
+              for nnzIdx in 0 ..< rownnz:
+                let dofid = da
+                let cdo = cdOff + dofid * 6
+                let ax = cdof[cdo]; let ay = cdof[cdo + 1]; let az = cdof[cdo + 2]
+                let lx = cdof[cdo + 3]; let ly = cdof[cdo + 4]; let lz = cdof[cdo + 5]
+                var j1p, j1r, j2p, j2r: Vec3f
+                if bodyIsdof[bw1 * isdofStride + dofid] != 0:
+                  j1p = [lx + (ay * off1z - az * off1y), ly + (az * off1x - ax * off1z), lz + (ax * off1y - ay * off1x)]
+                  j1r = [ax, ay, az]
+                if bodyIsdof[bw2 * isdofStride + dofid] != 0:
+                  j2p = [lx + (ay * off2z - az * off2y), ly + (az * off2x - ax * off2z), lz + (ax * off2y - ay * off2x)]
+                  j2r = [ax, ay, az]
+                let jpd = j2p - j1p
+                let jrd = j2r - j1r
+                var jVal = f0x * jpd[0] + f0y * jpd[1] + f0z * jpd[2]
+                if condim > 1:
+                  var ji = 0.0'f32
+                  if dimid2 == 1: ji = f1x * jpd[0] + f1y * jpd[1] + f1z * jpd[2]
+                  elif dimid2 == 2: ji = f2x * jpd[0] + f2y * jpd[1] + f2z * jpd[2]
+                  elif dimid2 == 3: ji = f0x * jrd[0] + f0y * jrd[1] + f0z * jrd[2]
+                  elif dimid2 == 4: ji = f1x * jrd[0] + f1y * jrd[1] + f1z * jrd[2]
+                  else: ji = f2x * jrd[0] + f2y * jrd[1] + f2z * jrd[2]
+                  if (dimid and 1) == 0: jVal += ji * frii
+                  else: jVal -= ji * frii
+                let sid = jSparseWorldOff + radr + nnzIdx
+                efcJColind[sid] = int32(dofid)
+                efcJ[sid] = jVal
+                jqv += jVal * qvel[qvOff + dofid]
+                if wda1 == da: wda1 = int(dofParentid[wda1])
+                if wda2 == da: wda2 = int(dofParentid[wda2])
+                da = max(wda1, wda2)
+              efcD[efcOff + efcid] = rowD
+              efcAref[efcOff + efcid] = -k * imp * pos - b * jqv - 0.0'f32
+              efcVel[efcOff + efcid] = jqv
+              efcPos[efcOff + efcid] = pos + includemargin
+              efcMargin[efcOff + efcid] = includemargin
+              efcFrictionloss[efcOff + efcid] = 0.0'f32
+              efcType[efcOff + efcid] = rowType
+              efcIdArr[efcOff + efcid] = int32(lc)
+          else:
+            for dimid in 0 ..< visDims:
+              let efcid = baseEfc + dimid
+              efcJRowadr[efcOff + efcid] = 0'i32
+              efcJRownnz[efcOff + efcid] = 0'i32
+              let jqv = 0.0'f32
+              efcD[efcOff + efcid] = rowD
+              efcAref[efcOff + efcid] = -k * imp * pos - b * jqv - 0.0'f32
+              efcVel[efcOff + efcid] = jqv
+              efcPos[efcOff + efcid] = pos + includemargin
+              efcMargin[efcOff + efcid] = includemargin
+              efcFrictionloss[efcOff + efcid] = 0.0'f32
+              efcType[efcOff + efcid] = rowType
+              efcIdArr[efcOff + efcid] = int32(lc)
+        else:
+          let r2 = int(bodyRootid[b2Raw]) * 3
+          let off2x = cpx - subtreeCom[comOff + r2]; let off2y = cpy - subtreeCom[comOff + r2 + 1]; let off2z = cpz - subtreeCom[comOff + r2 + 2]
+          let needRot = condim > 3
+          let supTmp = at(projL, 6 * nv)
+          let supCols = cast[ptr UncheckedArray[int32]](supTmp)
+          var nSup = 0
+
+          if b1Raw == 0:
+            let start2 = int(bodyAncAdr[b2Raw])
+            let end2 = int(bodyAncAdr[b2Raw + 1])
+            for p2 in start2 ..< end2:
+              let dofid = int(bodyAncIdx[p2])
+              let cOff = cdOff + dofid * 6
+              let ax = cdof[cOff]; let ay = cdof[cOff + 1]; let az = cdof[cOff + 2]
+              let lx = cdof[cOff + 3]; let ly = cdof[cOff + 4]; let lz = cdof[cOff + 5]
+              let jpx = 0.0'f32 + (lx + (ay * off2z - az * off2y))
+              let jpy = 0.0'f32 + (ly + (az * off2x - ax * off2z))
+              let jpz = 0.0'f32 + (lz + (ax * off2y - ay * off2x))
+              jp0[nSup] = jpx * f0x + jpy * f0y + jpz * f0z
+              jp1[nSup] = jpx * f1x + jpy * f1y + jpz * f1z
+              jp2[nSup] = jpx * f2x + jpy * f2y + jpz * f2z
+              if needRot:
+                jr0[nSup] = ax * f0x + ay * f0y + az * f0z
+                jr1[nSup] = ax * f1x + ay * f1y + az * f1z
+                jr2[nSup] = ax * f2x + ay * f2y + az * f2z
+              supCols[nSup] = int32(dofid)
+              inc nSup
+          else:
+            let r1 = int(bodyRootid[b1Raw]) * 3
+            let off1x = cpx - subtreeCom[comOff + r1]; let off1y = cpy - subtreeCom[comOff + r1 + 1]; let off1z = cpz - subtreeCom[comOff + r1 + 2]
+            var p1 = int(bodyAncAdr[b1Raw]); let end1 = int(bodyAncAdr[b1Raw + 1])
+            var p2 = int(bodyAncAdr[b2Raw]); let end2 = int(bodyAncAdr[b2Raw + 1])
+            while p1 < end1 or p2 < end2:
+              let d1 = if p1 < end1: int(bodyAncIdx[p1]) else: high(int)
+              let d2 = if p2 < end2: int(bodyAncIdx[p2]) else: high(int)
+              let dofid = min(d1, d2)
+              let aff1 = d1 == dofid
+              let aff2 = d2 == dofid
+              if aff1: inc p1
+              if aff2: inc p2
+              let cOff = cdOff + dofid * 6
+              let ax = cdof[cOff]; let ay = cdof[cOff + 1]; let az = cdof[cOff + 2]
+              let lx = cdof[cOff + 3]; let ly = cdof[cOff + 4]; let lz = cdof[cOff + 5]
+              var jpx, jpy, jpz, jrx, jry, jrz = 0.0'f32
+              if aff2:
+                jpx += lx + (ay * off2z - az * off2y)
+                jpy += ly + (az * off2x - ax * off2z)
+                jpz += lz + (ax * off2y - ay * off2x)
+                jrx += ax; jry += ay; jrz += az
+              if aff1:
+                jpx -= lx + (ay * off1z - az * off1y)
+                jpy -= ly + (az * off1x - ax * off1z)
+                jpz -= lz + (ax * off1y - ay * off1x)
+                jrx -= ax; jry -= ay; jrz -= az
+              jp0[nSup] = jpx * f0x + jpy * f0y + jpz * f0z
+              jp1[nSup] = jpx * f1x + jpy * f1y + jpz * f1z
+              jp2[nSup] = jpx * f2x + jpy * f2y + jpz * f2z
+              if needRot:
+                jr0[nSup] = jrx * f0x + jry * f0y + jrz * f0z
+                jr1[nSup] = jrx * f1x + jry * f1y + jrz * f1z
+                jr2[nSup] = jrx * f2x + jry * f2y + jrz * f2z
+              supCols[nSup] = int32(dofid)
+              inc nSup
+
+          for dimid in 0 ..< visDims:
+            let efcid = baseEfc + dimid
+            let jOff = efcid * nvPad
+            zeroMem(addr jLocal[jOff], nvPad * sizeof(float32))
+            let cBase = efcid * nv
+            var rn = 0'i32
+            var jq = 0.0'f32
+            if condim <= 1:
+              for k in 0 ..< nSup:
+                let i = int(supCols[k])
+                let jij = jp0[k]
+                jLocal[jOff + i] = jij
+                jq += jij * qvel[qvOff + i]
+                if jij != 0.0'f32:
+                  rowColsL[cBase + int(rn)] = int32(i)
+                  inc rn
+            else:
+              let dimid2 = dimid div 2 + 1
+              let frii = conFL[cf + 15 + dimid2 - 1]
+              let sign = frii * (1.0'f32 - 2.0'f32 * float32(dimid and 1))
+              let tang =
+                case dimid2
+                of 1: jp1
+                of 2: jp2
+                of 3: jr0
+                of 4: jr1
+                else: jr2
+              for k in 0 ..< nSup:
+                let i = int(supCols[k])
+                let jij = jp0[k] + sign * tang[k]
+                jLocal[jOff + i] = jij
+                jq += jij * qvel[qvOff + i]
+                if jij != 0.0'f32:
+                  rowColsL[cBase + int(rn)] = int32(i)
+                  inc rn
+            rowNnzL[efcid] = rn
+            efcD[efcOff + efcid] = rowD
+            efcAref[efcOff + efcid] = -k * imp * pos - b * jq - 0.0'f32
+            efcVel[efcOff + efcid] = jq
+            efcPos[efcOff + efcid] = pos + includemargin
+            efcMargin[efcOff + efcid] = includemargin
+            efcFrictionloss[efcOff + efcid] = 0.0'f32
+            efcType[efcOff + efcid] = rowType
+            efcIdArr[efcOff + efcid] = int32(lc)
+
+  if not isSparse:
+    let activeRows = min(njmax, int(nefcCnt))
+    if activeRows > 0:
+      copyMem(addr efcJ[jDenseWorldOff], addr jLocal[0], activeRows * nvPad * sizeof(float32))
+
+  if (d.flagsBits and StepFlagCollision) != 0:
+    if not rc.fromConstraintOnly:
+      let nConSave = int(rc.wNcon[w])
+      if nConSave > 0:
+        let aOff = rc.arenaUsed.fetchAdd(nConSave, moRelaxed)
+        if aOff + nConSave <= rc.arenaCap:
+          rc.wArenaOff[w] = int32(aOff)
+          copyMem(addr rc.conFbuf[aOff * FusedConFltStride], addr conFL[0], nConSave * FusedConFltStride * sizeof(float32))
+          copyMem(addr rc.conIbuf[aOff * FusedConIntStride], addr conIL[0], nConSave * FusedConIntStride * sizeof(int32))
+        else:
+          rc.capExceeded.store(1, moRelaxed)
+          return
+    else:
+      let nConSave = int(rc.wMaxCon[w])
+      if nConSave > 0:
+        let aOff = int(rc.wArenaOff[w])
+        copyMem(addr rc.conIbuf[aOff * FusedConIntStride], addr conIL[0], nConSave * FusedConIntStride * sizeof(int32))
+
+  neArr[w] = 0'i32
+  nfArr[w] = nfCnt
+  nlArr[w] = nlCnt
+  nefcArr[w] = nefcCnt
+  if isSparse:
+    efcJtdajNblock[w] = jblockCnt
+
+  # 6. Transmission & Actuator Velocity
+  if nu > 0:
+    let trnid = toPtr[int32](d.actuatorTrnid)
+    let jntDofadr = toPtr[int32](d.jntDofadr)
+    let jntQposadr = toPtr[int32](d.jntQposadr)
+    let gear = toPtr[float32](d.actuatorGear)
+    let actLen = toPtr[float32](d.actuatorLength)
+    let actMom = toPtr[float32](d.actuatorMoment)
+    let momRnnz = toPtr[int32](d.momentRownnz)
+    let momRadr = toPtr[int32](d.momentRowadr)
+    let momCol = toPtr[int32](d.momentColind)
+    let actVel = toPtr[float32](d.actuatorVelocity)
+    let gearRow = mRow(d, ML_ACT_GEAR, w)
+    let uOff = w * nu
+    for actid in 0 ..< nu:
+      let jntid = int(trnid[actid * 2])
+      let vadr = int(jntDofadr[jntid])
+      let qadr = int(jntQposadr[jntid])
+      let g0 = gear[gearRow + actid * 6]
+      actLen[uOff + actid] = qpos[qpOff + qadr] * g0
+      momRnnz[uOff + actid] = 1'i32
+      momRadr[uOff + actid] = int32(actid)
+      momCol[uOff + actid] = int32(vadr)
+      actMom[uOff + actid] = g0
+      actVel[uOff + actid] = g0 * qvel[qvOff + vadr]
+
+  # 7. CoM Velocity (cvel, cdof_dot)
+  let cvel = toPtr[float32](d.cvel)
+  let cdofDot = toPtr[float32](d.cdofDot)
+  let cvOff = w * nbody * 6
+  let cdOff = w * nv * 6
+  for c in 0 ..< 6:
+    cvel[cvOff + c] = 0.0'f32
+  let bodyBranches = toPtr[int32](d.bodyBranches)
+  let bodyBranchStart = toPtr[int32](d.bodyBranchStart)
+  let bodyParentid = toPtr[int32](d.bodyParentid)
+  let bodyJntnum = toPtr[int32](d.bodyJntnum)
+  let bodyJntadr = toPtr[int32](d.bodyJntadr)
+  let bodyDofadr = toPtr[int32](d.bodyDofadr)
+  let jntType = toPtr[int32](d.jntType)
+  for branch in 0 ..< nbranch:
+    for i in int(bodyBranchStart[branch]) ..< int(bodyBranchStart[branch + 1]):
+      let bodyid = int(bodyBranches[i])
+      let pid = int(bodyParentid[bodyid])
+      var cv: array[6, float32]
+      for c in 0 ..< 6: cv[c] = cvel[cvOff + pid * 6 + c]
+      var dofid = int(bodyDofadr[bodyid])
+      let jntid = int(bodyJntadr[bodyid])
+      let jntnum = int(bodyJntnum[bodyid])
+      if jntnum == 0:
+        for c in 0 ..< 6: cvel[cvOff + bodyid * 6 + c] = cv[c]
+        continue
+      for j in jntid ..< jntid + jntnum:
+        let jt = jntType[j]
+        if jt == JointTypeFree:
+          for k in 0 ..< 3:
+            let q = qvel[qvOff + dofid + k]
+            for c in 0 ..< 6: cv[c] += cdof[cdOff + (dofid + k) * 6 + c] * q
+          for c in 0 ..< 6:
+            cdofDot[cdOff + dofid * 6 + c] = 0.0'f32
+            cdofDot[cdOff + (dofid + 1) * 6 + c] = 0.0'f32
+            cdofDot[cdOff + (dofid + 2) * 6 + c] = 0.0'f32
+          for k in 3 ..< 6:
+            var cdo: array[6, float32]
+            for c in 0 ..< 6: cdo[c] = cdof[cdOff + (dofid + k) * 6 + c]
+            let res = mcross(cv, cdo)
+            for c in 0 ..< 6: cdofDot[cdOff + (dofid + k) * 6 + c] = res[c]
+          for k in 3 ..< 6:
+            let q = qvel[qvOff + dofid + k]
+            for c in 0 ..< 6: cv[c] += cdof[cdOff + (dofid + k) * 6 + c] * q
+          dofid += 6
+        elif jt == JointTypeBall:
+          for k in 0 ..< 3:
+            var cdo: array[6, float32]
+            for c in 0 ..< 6: cdo[c] = cdof[cdOff + (dofid + k) * 6 + c]
+            let res = mcross(cv, cdo)
+            for c in 0 ..< 6: cdofDot[cdOff + (dofid + k) * 6 + c] = res[c]
+          for k in 0 ..< 3:
+            let q = qvel[qvOff + dofid + k]
+            for c in 0 ..< 6: cv[c] += cdof[cdOff + (dofid + k) * 6 + c] * q
+          dofid += 3
+        else:
+          var cdo: array[6, float32]
+          for c in 0 ..< 6: cdo[c] = cdof[cdOff + dofid * 6 + c]
+          let res = mcross(cv, cdo)
+          for c in 0 ..< 6: cdofDot[cdOff + dofid * 6 + c] = res[c]
+          let q = qvel[qvOff + dofid]
+          for c in 0 ..< 6: cv[c] += cdo[c] * q
+          dofid += 1
+      for c in 0 ..< 6: cvel[cvOff + bodyid * 6 + c] = cv[c]
+
+  # 8. Passive forces (spring, damper, gravcomp, qfrc_passive)
+  let qfrcSpring = toPtr[float32](d.qfrcSpring)
+  let qfrcDamper = toPtr[float32](d.qfrcDamper)
+  let qfrcGravcomp = toPtr[float32](d.qfrcGravcomp)
+  let qfrcPassive = toPtr[float32](d.qfrcPassive)
+  let spOff = w * int(d.qfrcSpringStride)
+  let dmOff = w * int(d.qfrcDamperStride)
+  let gcOff = w * int(d.qfrcGravcompStride)
+  let paOff = w * int(d.qfrcPassiveStride)
+  let gravityEnabled = (disableflags and DisableGravity) == 0
+
+  if (disableflags and (DisableSpring or DisableDamper)) == (DisableSpring or DisableDamper):
+    zeroMem(addr qfrcSpring[spOff], nv * sizeof(float32))
+    zeroMem(addr qfrcDamper[dmOff], nv * sizeof(float32))
+  else:
+    let dsblSpring = (disableflags and DisableSpring) != 0
+    let dsblDamper = (disableflags and DisableDamper) != 0
+    let jntStiffness = toPtr[float32](d.jntStiffness)
+    let jntStiffPoly = toPtr[float32](d.jntStiffnessPoly)
+    let dofDamping = toPtr[float32](d.dofDamping)
+    let dofDampPoly = toPtr[float32](d.dofDampingPoly)
+    let qposSpring = toPtr[float32](d.qposSpring)
+    let jntDofadr = toPtr[int32](d.jntDofadr)
+    let jntQposadr = toPtr[int32](d.jntQposadr)
+    let stRow = mRow(d, ML_JNT_STIFFNESS, w)
+    let spRow = mRow(d, ML_JNT_STIFFPOLY, w)
+    let dmRow = mRow(d, ML_DOF_DAMPING, w)
+    let dpRow = mRow(d, ML_DOF_DAMPPOLY, w)
+    let qsRow = mRow(d, ML_QPOS_SPRING, w)
+    for jntid in 0 ..< njnt:
+      let dofid = int(jntDofadr[jntid])
+      let jt = jntType[jntid]
+      let stiffness = jntStiffness[stRow + jntid]
+      let sp0 = jntStiffPoly[spRow + jntid * 2]
+      let sp1 = jntStiffPoly[spRow + jntid * 2 + 1]
+      let hasStiff = (stiffness != 0.0'f32 or sp0 != 0.0'f32 or sp1 != 0.0'f32) and not dsblSpring
+      let ndof = if jt == JointTypeFree: 6 elif jt == JointTypeBall: 3 else: 1
+      if dsblDamper:
+        for i in 0 ..< ndof: qfrcDamper[dmOff + dofid + i] = 0.0'f32
+      else:
+        for i in 0 ..< ndof:
+          let df = dofid + i
+          let damp = dofDamping[dmRow + df]
+          let dp0 = dofDampPoly[dpRow + df * 2]
+          let dp1 = dofDampPoly[dpRow + df * 2 + 1]
+          if damp != 0.0'f32 or dp0 != 0.0'f32 or dp1 != 0.0'f32:
+            let v = qvel[qvOff + df]
+            qfrcDamper[dmOff + df] = -v * polyForce(damp, dp0, dp1, v, true)
+          else:
+            qfrcDamper[dmOff + df] = 0.0'f32
+      if not hasStiff:
+        for i in 0 ..< ndof: qfrcSpring[spOff + dofid + i] = 0.0'f32
+        continue
+      let qadr = int(jntQposadr[jntid])
+      if jt == JointTypeFree:
+        let d0 = qpos[qpOff + qadr] - qposSpring[qsRow + qadr]
+        let d1 = qpos[qpOff + qadr + 1] - qposSpring[qsRow + qadr + 1]
+        let d2 = qpos[qpOff + qadr + 2] - qposSpring[qsRow + qadr + 2]
+        let r = sqrt(d0 * d0 + d1 * d1 + d2 * d2)
+        let k = polyForce(stiffness, sp0, sp1, r, false)
+        qfrcSpring[spOff + dofid] = -k * d0
+        qfrcSpring[spOff + dofid + 1] = -k * d1
+        qfrcSpring[spOff + dofid + 2] = -k * d2
+        let rot = normQuat(kgQuat(qpos, qpOff + qadr + 3))
+        let qref = kgQuat(qposSpring, qsRow + qadr + 3)
+        let dif = quatSub(rot, qref)
+        let rRot = sqrt(dif[0] * dif[0] + dif[1] * dif[1] + dif[2] * dif[2])
+        let kRot = polyForce(stiffness, sp0, sp1, rRot, false)
+        qfrcSpring[spOff + dofid + 3] = -kRot * dif[0]
+        qfrcSpring[spOff + dofid + 4] = -kRot * dif[1]
+        qfrcSpring[spOff + dofid + 5] = -kRot * dif[2]
+      elif jt == JointTypeBall:
+        let rot = normQuat(kgQuat(qpos, qpOff + qadr))
+        let qref = kgQuat(qposSpring, qsRow + qadr)
+        let dif = quatSub(rot, qref)
+        let r = sqrt(dif[0] * dif[0] + dif[1] * dif[1] + dif[2] * dif[2])
+        let k = polyForce(stiffness, sp0, sp1, r, false)
+        qfrcSpring[spOff + dofid] = -k * dif[0]
+        qfrcSpring[spOff + dofid + 1] = -k * dif[1]
+        qfrcSpring[spOff + dofid + 2] = -k * dif[2]
+      else:
+        let fdif = qpos[qpOff + qadr] - qposSpring[qsRow + qadr]
+        qfrcSpring[spOff + dofid] = -fdif * polyForce(stiffness, sp0, sp1, fdif, false)
+
+  zeroMem(addr qfrcGravcomp[gcOff], nv * sizeof(float32))
+  if gravityEnabled and (d.flagsBits and StepFlagGravcomp) != 0:
+    let gravity = toPtr[float32](d.optGravity)
+    let gRow = mRow(d, ML_GRAVITY, w)
+    let gx = gravity[gRow]; let gy = gravity[gRow + 1]; let gz = gravity[gRow + 2]
+    let bodyGravcomp = toPtr[float32](d.bodyGravcomp)
+    let bodyMass = toPtr[float32](d.bodyMass)
+    let bodyRootid = toPtr[int32](d.bodyRootid)
+    let bodyIsdof = toPtr[int32](d.bodyIsdofancestor)
+    let isdofStride = int(d.isdofStride)
+    let gcRow = mRow(d, ML_BODY_GRAVCOMP, w)
+    let massRow = mRow(d, ML_BODY_MASS, w)
+    let xiOff = w * nbody * 3
+    let comOff = w * nbody * 3
+    for b in 1 ..< nbody:
+      let gc = bodyGravcomp[gcRow + b]
+      if gc == 0.0'f32:
+        continue
+      let mass = bodyMass[massRow + b] * gc
+      let fx = -gx * mass; let fy = -gy * mass; let fz = -gz * mass
+      let root = int(bodyRootid[b])
+      let ox = xipos[xiOff + b * 3] - subtreeCom[comOff + root * 3]
+      let oy = xipos[xiOff + b * 3 + 1] - subtreeCom[comOff + root * 3 + 1]
+      let oz = xipos[xiOff + b * 3 + 2] - subtreeCom[comOff + root * 3 + 2]
+      for df in 0 ..< nv:
+        if bodyIsdof[b * isdofStride + df] == 0:
+          continue
+        let c = cdOff + df * 6
+        let ax = cdof[c]; let ay = cdof[c + 1]; let az = cdof[c + 2]
+        let jx = cdof[c + 3] + (ay * oz - az * oy)
+        let jy = cdof[c + 4] + (az * ox - ax * oz)
+        let jz = cdof[c + 5] + (ax * oy - ay * ox)
+        qfrcGravcomp[gcOff + df] += jx * fx + jy * fy + jz * fz
+
+  let jntActgravcomp = toPtr[int32](d.jntActgravcomp)
+  let dofJntid = toPtr[int32](d.dofJntid)
+  if gravityEnabled and (d.flagsBits and StepFlagGravcomp) != 0:
+    for df in 0 ..< nv:
+      var p = qfrcSpring[spOff + df] + qfrcDamper[dmOff + df]
+      if jntActgravcomp[int(dofJntid[df])] == 0:
+        p += qfrcGravcomp[gcOff + df]
+      qfrcPassive[paOff + df] = p
+  else:
+    for df in 0 ..< nv:
+      qfrcPassive[paOff + df] = qfrcSpring[spOff + df] + qfrcDamper[dmOff + df]
+
+  # 9. RNE (cacc, cfrc_int, qfrc_bias)
+  let cacc = toPtr[float32](d.cacc)
+  let cfrcInt = toPtr[float32](d.cfrcInt)
+  let cinert = toPtr[float32](d.cinert)
+  let qfrcBias = toPtr[float32](d.qfrcBias)
+  let bodyDofnum = toPtr[int32](d.bodyDofnum)
+  let dofBodyid = toPtr[int32](d.dofBodyid)
+  let bodyTree = toPtr[int32](d.bodyTree)
+  let treeOffsets = toPtr[int32](d.treeOffsets)
+  let qbOff = w * int(d.qfrcBiasStride)
+  for c in 0 ..< 6: cacc[cvOff + c] = 0.0'f32
+  if gravityEnabled:
+    let gravity = toPtr[float32](d.optGravity)
+    let gRow = mRow(d, ML_GRAVITY, w)
+    for c in 0 ..< 3: cacc[cvOff + 3 + c] = -gravity[gRow + c]
+  for branch in 0 ..< nbranch:
+    let start = int(bodyBranchStart[branch])
+    let stop = int(bodyBranchStart[branch + 1])
+    if start >= stop:
+      continue
+    let pid = int(bodyParentid[int(bodyBranches[start])])
+    var local: array[6, float32]
+    for c in 0 ..< 6: local[c] = cacc[cvOff + pid * 6 + c]
+    for i in start ..< stop:
+      let bodyid = int(bodyBranches[i])
+      let dnum = int(bodyDofnum[bodyid])
+      let dadr = int(bodyDofadr[bodyid])
+      for j in 0 ..< dnum:
+        let k = 6 * (dadr + j)
+        let qv = qvel[qvOff + dadr + j]
+        for c in 0 ..< 6: local[c] += cdofDot[cdOff + k + c] * qv
+      for c in 0 ..< 6: cacc[cvOff + bodyid * 6 + c] = local[c]
+  for c in 0 ..< 6: cfrcInt[cvOff + c] = 0.0'f32
+  let cinOff = w * nbody * 10
+  for bodyid in 1 ..< nbody:
+    let bo = cvOff + bodyid * 6
+    let io = cinOff + bodyid * 10
+    var ca, cv: array[6, float32]
+    for c in 0 ..< 6:
+      ca[c] = cacc[bo + c]
+      cv[c] = cvel[bo + c]
+    let frc = inertVecArr(cinert, io, ca)
+    let tmp = inertVecArr(cinert, io, cv)
+    let mcf = motionCrossForce(cv, tmp)
+    for c in 0 ..< 6: cfrcInt[bo + c] = frc[c] + mcf[c]
+  for level in countdown(nlevels - 1, 0):
+    for node in int(treeOffsets[level]) ..< int(treeOffsets[level + 1]):
+      let bodyid = int(bodyTree[node])
+      if bodyid == 0:
+        continue
+      let pid = int(bodyParentid[bodyid])
+      for c in 0 ..< 6: cfrcInt[cvOff + pid * 6 + c] += cfrcInt[cvOff + bodyid * 6 + c]
+  for df in 0 ..< nv:
+    let bodyid = int(dofBodyid[df])
+    let cfOff = cvOff + bodyid * 6
+    var acc = 0.0'f32
+    for c in 0 ..< 6: acc += cdof[cdOff + df * 6 + c] * cfrcInt[cfOff + c]
+    qfrcBias[qbOff + df] = acc
+
+  # 10. Actuation (actuator_force, qfrc_actuator)
+  let qfrcActuator = toPtr[float32](d.qfrcActuator)
+  let actForce = toPtr[float32](d.actuatorForce)
+  let qactOff = w * int(d.qfrcActuatorStride)
+  zeroMem(addr qfrcActuator[qactOff], nv * sizeof(float32))
+  if nu == 0 or (disableflags and DisableActuation) != 0:
+    if nu > 0:
+      zeroMem(addr actForce[w * nu], nu * sizeof(float32))
+  else:
+    let ctrl = toPtr[float32](d.ctrl)
+    let ctrladr = toPtr[int32](d.actuatorCtrladr)
+    let ctrllimited = toPtr[bool](d.actuatorCtrllimited)
+    let forcelimited = toPtr[bool](d.actuatorForcelimited)
+    let gaintype = toPtr[int32](d.actuatorGaintype)
+    let biastype = toPtr[int32](d.actuatorBiastype)
+    let ctrlRange = toPtr[float32](d.actuatorCtrlrange)
+    let gainprm = toPtr[float32](d.actuatorGainprm)
+    let biasprm = toPtr[float32](d.actuatorBiasprm)
+    let forcerange = toPtr[float32](d.actuatorForcerange)
+    let jntActfrclimited = toPtr[bool](d.jntActfrclimited)
+    let jntActfrcrange = toPtr[float32](d.jntActfrcrange)
+    let actLen = toPtr[float32](d.actuatorLength)
+    let actVel = toPtr[float32](d.actuatorVelocity)
+    let actMom = toPtr[float32](d.actuatorMoment)
+    let momCol = toPtr[int32](d.momentColind)
+    let clampDis = (disableflags and DisableClampctrl) != 0
+    let ctrlOff = (w mod int(d.ctrlWorlds)) * int(d.ctrlStride)
+    let crRow = mRow(d, ML_ACT_CTRLRANGE, w)
+    let gpRow = mRow(d, ML_ACT_GAINPRM, w)
+    let bpRow = mRow(d, ML_ACT_BIASPRM, w)
+    let frRow = mRow(d, ML_ACT_FORCERANGE, w)
+    let arRow = mRow(d, ML_JNT_ACTFRCRANGE, w)
+    let uOff = w * nu
+
+    for actid in 0 ..< nu:
+      let uadr = int(ctrladr[actid])
+      var u = ctrl[ctrlOff + uadr]
+      if ctrllimited[uadr] and not clampDis:
+        let lo = ctrlRange[crRow + uadr * 2]
+        let hi = ctrlRange[crRow + uadr * 2 + 1]
+        if u < lo: u = lo
+        elif u > hi: u = hi
+      let length = actLen[uOff + actid]
+      let vel = actVel[uOff + actid]
+      var gain = gainprm[gpRow + actid * 10]
+      if gaintype[actid] == 1'i32:  # GainType.AFFINE
+        gain = gain + gainprm[gpRow + actid * 10 + 1] * length + gainprm[gpRow + actid * 10 + 2] * vel
+      var bias = 0.0'f32
+      if biastype[actid] == 1'i32:  # BiasType.AFFINE
+        bias = biasprm[bpRow + actid * 10] + biasprm[bpRow + actid * 10 + 1] * length + biasprm[bpRow + actid * 10 + 2] * vel
+      var force = if biastype[actid] == 0'i32: gain * u else: gain * u + bias
+      if forcelimited[actid]:
+        let lo = forcerange[frRow + actid * 2]
+        let hi = forcerange[frRow + actid * 2 + 1]
+        if force < lo: force = lo
+        elif force > hi: force = hi
+      actForce[uOff + actid] = force
+      let col = int(momCol[uOff + actid])
+      qfrcActuator[qactOff + col] += actMom[uOff + actid] * force
+
+    for df in 0 ..< nv:
+      let jntid = int(dofJntid[df])
+      var qf = qfrcActuator[qactOff + df]
+      if gravityEnabled and jntActgravcomp[jntid] != 0:
+        qf += qfrcGravcomp[gcOff + df]
+      if jntActfrclimited[jntid]:
+        let lo = jntActfrcrange[arRow + jntid * 2]
+        let hi = jntActfrcrange[arRow + jntid * 2 + 1]
+        if qf < lo: qf = lo
+        elif qf > hi: qf = hi
+      qfrcActuator[qactOff + df] = qf
+
+  # 11. Acceleration (qfrc_smooth, xfrc_accumulate, factor_solve_i)
+  let qfrcApplied = toPtr[float32](d.qfrcApplied)
+  let xfrcApplied = toPtr[float32](d.xfrcApplied)
+  let qsOff = w * int(d.qfrcSmoothStride)
+  let qappOff = w * int(d.qfrcAppliedStride)
+  for df in 0 ..< nv:
+    qfrcSmooth[qsOff + df] =
+      qfrcPassive[paOff + df] - qfrcBias[qbOff + df] + qfrcActuator[qactOff + df] + qfrcApplied[qappOff + df]
+
+  let xfOff = w * int(d.xfrcAppliedStride)
+  let xfLen = nbody * 6
+  var xfrcAny = false
+  var xk = 0
+  when defined(arm64) or defined(aarch64):
+    var accOr = vreinterpretq_u32_f32(vdupq_n_f32(0.0'f32))
+    while xk + 4 <= xfLen:
+      let fv = vld1q_f32(addr xfrcApplied[xfOff + xk])
+      # Clear sign bit (-0.0f is still zero) by doubling in uint32 or checking raw float afterwards
+      accOr = vorrq_u32(accOr, vreinterpretq_u32_f32(fv))
+      xk += 4
+    if vmaxvq_u32(accOr) != 0'u32:
+      for c in 0 ..< xk:
+        if xfrcApplied[xfOff + c] != 0.0'f32:
+          xfrcAny = true
+          break
+  while not xfrcAny and xk < xfLen:
+    if xfrcApplied[xfOff + xk] != 0.0'f32:
+      xfrcAny = true
+      break
+    inc xk
+  if xfrcAny:
+    let bodyRootid = toPtr[int32](d.bodyRootid)
+    let xiOff = w * nbody * 3
+    let comOff = w * nbody * 3
+    for df in 0 ..< nv:
+      var accumul = 0.0'f32
+      let c0 = cdof[cdOff + df * 6]; let c1 = cdof[cdOff + df * 6 + 1]; let c2 = cdof[cdOff + df * 6 + 2]
+      let c3 = cdof[cdOff + df * 6 + 3]; let c4 = cdof[cdOff + df * 6 + 4]; let c5 = cdof[cdOff + df * 6 + 5]
+      let dofbodyid = int(dofBodyid[df])
+      for b in 0 ..< nbody:
+        var zero = true
+        for c in 0 ..< 6:
+          if xfrcApplied[xfOff + b * 6 + c] != 0.0'f32:
+            zero = false
+            break
+        if zero:
+          continue
+        var p = b
+        while p != 0 and p != dofbodyid:
+          p = int(bodyParentid[p])
+        if p == 0:
+          continue
+        let root = int(bodyRootid[b])
+        let ox = xipos[xiOff + b * 3] - subtreeCom[comOff + root * 3]
+        let oy = xipos[xiOff + b * 3 + 1] - subtreeCom[comOff + root * 3 + 1]
+        let oz = xipos[xiOff + b * 3 + 2] - subtreeCom[comOff + root * 3 + 2]
+        let cx = c1 * oz - c2 * oy
+        let cy = c2 * ox - c0 * oz
+        let cz = c0 * oy - c1 * ox
+        accumul +=
+          c3 * xfrcApplied[xfOff + b * 6] + c4 * xfrcApplied[xfOff + b * 6 + 1] + c5 * xfrcApplied[xfOff + b * 6 + 2] +
+          c0 * xfrcApplied[xfOff + b * 6 + 3] + c1 * xfrcApplied[xfOff + b * 6 + 4] + c2 * xfrcApplied[xfOff + b * 6 + 5] +
+          cx * xfrcApplied[xfOff + b * 6] + cy * xfrcApplied[xfOff + b * 6 + 1] + cz * xfrcApplied[xfOff + b * 6 + 2]
+      qfrcSmooth[qsOff + df] += accumul
+
+  var mRowEndEnv {.noinit.}: array[512, int32]
+  let mRowEndPtr = cast[ptr UncheckedArray[int32]](addr mRowEndEnv[0])
+  let singleFullM = stepFactorSolveTiles(
+    d, w, M, qfrcSmooth, int(d.qfrcSmoothStride),
+    toPtr[float32](d.qLD), toPtr[float32](d.qLDiagInv), qaccSmooth,
+    qldLen, nv, int(d.qaccSmoothStride), bxL, mRowEndPtr, writeQld = false,
+  )
+
+  # 12. Constraint Solver (Newton, pyramidal)
+  let warmstart = (disableflags and DisableWarmstart) == 0
+  let solverNiterArr = toPtr[int32](d.solverNiter)
+  if njmax == 0:
+    copyMem(addr qacc[qaOff], addr qaccSmooth[w * int(d.qaccSmoothStride)], nv * sizeof(float32))
+    solverNiterArr[w] = 0'i32
+  elif isSparse:
+    newtonSolveSparseWorld(
+      w, nv, nvPad, njmax, nC, njmaxNnz, int(d.optIterations), int(d.lsIterations),
+      int(d.groupsPerWorld), int(d.slotsPerWorld),
+      mLead(d, ML_TOLERANCE), mLead(d, ML_LS_TOLERANCE), mLead(d, ML_MEANINERTIA),
+      int(d.qfrcSmoothStride), int(d.qaccSmoothStride), int(d.qaccWarmstartStride),
+      int(d.qaccStride), int(d.qfrcConstraintStride), int(d.maStride),
+      warmstart,
+      toPtr[float32](d.optTolerance), toPtr[float32](d.optLsTolerance), toPtr[float32](d.statMeaninertia),
+      toPtr[int32](d.mColind), toPtr[int32](d.mHinitI),
+      toPtr[int32](d.mMulmRowadr), toPtr[int32](d.mMulmCol), toPtr[int32](d.mMulmMadr),
+      neArr, nfArr, nefcArr, solverNiterArr, overflow,
+      efcJtdajAdr, efcJtdajNrow, efcJtdajNblock, efcJRowadr, efcJRownnz, efcJColind,
+      M, qfrcSmooth, qaccSmooth, qaccWarmstart, qacc, qfrcConstraint,
+      efcJ, efcD, efcAref, efcFrictionloss, toPtr[float32](d.efcForce), efcMa,
+      toPtr[int32](d.efcState),
+      hLocal, factorPtr, jarefL, jvL, searchL, mvL, gradL, quadChangedL,
+    )
+  else:
+    # Dense L1-resident Newton solve (jLocal + rowNnzL/rowColsL already in L1D!)
+    let ne = 0
+    let nf = int(nfCnt)
+    let nefc = min(njmax, int(nefcCnt))
+    let nenf = min(nf, nefc)
+    let qasOff = w * int(d.qaccSmoothStride)
+    let qawOff = w * int(d.qaccWarmstartStride)
+    let qcOff = w * int(d.qfrcConstraintStride)
+    let maOff = w * int(d.maStride)
+    let mOff = w * nC
+    let mColind = toPtr[int32](d.mColind)
+    let mHinitI = toPtr[int32](d.mHinitI)
+    let mMulmRowadr = toPtr[int32](d.mMulmRowadr)
+    let mMulmCol = toPtr[int32](d.mMulmCol)
+    let mMulmMadr = toPtr[int32](d.mMulmMadr)
+    let efcForce = toPtr[float32](d.efcForce)
+    let efcState = toPtr[int32](d.efcState)
+    let optTol = toPtr[float32](d.optTolerance)
+    let optLsTol = toPtr[float32](d.optLsTolerance)
+    let statMi = toPtr[float32](d.statMeaninertia)
+    let nTol = mLead(d, ML_TOLERANCE)
+    let nLsTol = mLead(d, ML_LS_TOLERANCE)
+    let nMean = mLead(d, ML_MEANINERTIA)
+    let optIterations = int(d.optIterations)
+    let lsIterations = int(d.lsIterations)
+    var jrow {.noinit.}: array[JRowMax, float32]
+    var hRowEndEnv {.noinit.}: array[512, int32]
+    let hRowEndPtr = cast[ptr UncheckedArray[int32]](addr hRowEndEnv[0])
+
+    if warmstart and int(nefcCnt) > 0:
+      copyMem(addr qacc[qaOff], addr qaccWarmstart[qawOff], nv * sizeof(float32))
+    else:
+      copyMem(addr qacc[qaOff], addr qaccSmooth[qasOff], nv * sizeof(float32))
+
+    var solverNiter = 0'i32
+    var searchUnchanged = false
+    var lsExhausted = false
+
+    for efcid in 0 ..< nefc:
+      let jRow = efcid * nvPad
+      let rn = int(rowNnzL[efcid])
+      let cBase = efcid * nv
+      var jr = 0.0'f32
+      for k in 0 ..< rn:
+        let col = int(rowColsL[cBase + k])
+        jr += jLocal[jRow + col] * qacc[qaOff + col]
+      jarefL[efcid] = jr - efcAref[efcOff + efcid]
+
+    for i in 0 ..< nv:
+      var acc = 0.0'f32
+      for k in int(mMulmRowadr[i]) ..< int(mMulmRowadr[i + 1]):
+        acc += M[mOff + int(mMulmMadr[k])] * qacc[qaOff + int(mMulmCol[k])]
+      efcMa[maOff + i] = acc
+
+    var nQuad = 0
+    zeroMem(addr qfrcConstraint[qcOff], nv * sizeof(float32))
+    for efcid in 0 ..< nefc:
+      let dVal = efcD[efcOff + efcid]
+      let fVal = if efcid >= ne and efcid < nenf: efcFrictionloss[efcOff + efcid] else: 0.0'f32
+      let (force, state) = evalPyramidalRow(efcid, ne, nenf, jarefL[efcid], dVal, fVal)
+      efcForce[efcOff + efcid] = force
+      efcState[efcOff + efcid] = state
+      if state == Quadratic:
+        inc nQuad
+      if force != 0.0'f32:
+        let jRow = efcid * nvPad
+        let rn = int(rowNnzL[efcid])
+        let cBase = efcid * nv
+        for k in 0 ..< rn:
+          let col = int(rowColsL[cBase + k])
+          qfrcConstraint[qcOff + col] += force * jLocal[jRow + col]
+
+    var gDot = 0.0'f32
+    for i in 0 ..< nv:
+      let g = efcMa[maOff + i] - qfrcSmooth[qsOff + i] - qfrcConstraint[qcOff + i]
+      gradL[i] = g
+      gDot += g * g
+    var gradScale = 1.0'f32
+
+    var hBuilt = false
+    var usingBx = false
+    for i in 0 ..< nv: searchL[i] = gradL[i]
+
+    if nQuad == 0 and singleFullM:
+      usingBx = true
+      choleskySolveEnv(bxL, nv, nv, searchL, mRowEndPtr)
+    else:
+      hBuilt = true
+      zeroMem(hLocal, nv * nvPad * sizeof(float32))
+      for e in 0 ..< nC:
+        let mVal = M[mOff + e]
+        if mVal != 0.0'f32:
+          hLocal[int(mColind[e]) * nvPad + int(mHinitI[e])] += mVal
+
+      for efcid in 0 ..< nefc:
+        if efcState[efcOff + efcid] != Quadratic:
+          continue
+        let dk = efcD[efcOff + efcid]
+        if dk == 0.0'f32:
+          continue
+        let rn = int(rowNnzL[efcid])
+        if rn == 0:
+          continue
+        let jk = efcid * nvPad
+        let cBase = efcid * nv
+        let cMax = int(rowColsL[cBase + rn - 1]) + 1
+        when defined(arm64) or defined(aarch64):
+          for ki in 0 ..< rn:
+            let i = int(rowColsL[cBase + ki])
+            let ji = dk * jLocal[jk + i]
+            if ji == 0.0'f32: continue
+            let hRow = i * nvPad
+            if (rn - ki) * 2 >= cMax - i:
+              var j = i
+              let jiVec = vdupq_n_f32(ji)
+              while j + 4 <= cMax:
+                let hv = vld1q_f32(addr hLocal[hRow + j])
+                let jv = vld1q_f32(addr jLocal[jk + j])
+                vst1q_f32(addr hLocal[hRow + j], vaddq_f32(hv, vmulq_f32(jiVec, jv)))
+                j += 4
+              while j < cMax:
+                hLocal[hRow + j] += ji * jLocal[jk + j]
+                inc j
+            else:
+              for kj in ki ..< rn:
+                let jj = int(rowColsL[cBase + kj])
+                hLocal[hRow + jj] += ji * jLocal[jk + jj]
+        else:
+          if rn <= JRowMax:
+            for k in 0 ..< rn: jrow[k] = jLocal[jk + int(rowColsL[cBase + k])]
+            for ki in 0 ..< rn:
+              let ji = dk * jrow[ki]
+              if ji == 0.0'f32: continue
+              let hRow = int(rowColsL[cBase + ki]) * nvPad
+              for kj in ki ..< rn:
+                hLocal[hRow + int(rowColsL[cBase + kj])] += ji * jrow[kj]
+          else:
+            for ki in 0 ..< rn:
+              let i = int(rowColsL[cBase + ki])
+              let ji = dk * jLocal[jk + i]
+              if ji == 0.0'f32: continue
+              let hRow = i * nvPad
+              for kj in ki ..< rn:
+                let jj = int(rowColsL[cBase + kj])
+                hLocal[hRow + jj] += ji * jLocal[jk + jj]
+
+      for i in 0 ..< nv:
+        let rowOff = i * nvPad + i
+        copyMem(addr factorPtr[rowOff], addr hLocal[rowOff], (nv - i) * sizeof(float32))
+      choleskyFactorizeEnv(factorPtr, nv, nvPad, hRowEndPtr)
+      choleskySolveEnv(factorPtr, nv, nvPad, searchL, hRowEndPtr)
+
+    var searchDot = 0.0'f32
+    var newtonDecrement = 0.0'f32
+    for i in 0 ..< nv:
+      let xi = searchL[i]
+      searchDot += xi * xi
+      newtonDecrement += gradL[i] * xi
+      searchL[i] = -xi
+
+    let tolerance = optTol[w mod nTol]
+    let meaninertia = statMi[w mod nMean]
+    let invScale = 1.0'f32 / (meaninertia * float32(nv))
+
+    for iter in 0 ..< optIterations:
+      if not searchUnchanged:
+        for i in 0 ..< nv:
+          var acc = 0.0'f32
+          for k in int(mMulmRowadr[i]) ..< int(mMulmRowadr[i + 1]):
+            acc += M[mOff + int(mMulmMadr[k])] * searchL[int(mMulmCol[k])]
+          mvL[i] = acc
+        for efcid in 0 ..< nefc:
+          let jRow = efcid * nvPad
+          let rn = int(rowNnzL[efcid])
+          let cBase = efcid * nv
+          var jvVal = 0.0'f32
+          for k in 0 ..< rn:
+            let col = int(rowColsL[cBase + k])
+            jvVal += jLocal[jRow + col] * searchL[col]
+          jvL[efcid] = jvVal
+
+      var improvement = 0.0'f32
+      var alphaVal = 0.0'f32
+      linesearchPyramidalLocal(
+        w, ne, nf, nefc, nv, lsIterations,
+        nTol, nLsTol, nMean, int(d.qfrcSmoothStride), int(d.qaccStride), int(d.maStride),
+        true, false,
+        optTol, optLsTol, statMi,
+        qfrcSmooth, efcD, efcFrictionloss, efcOff,
+        jarefL, searchL, mvL, jvL, searchDot,
+        qacc, efcMa, overflow,
+        improvement, alphaVal, lsExhausted,
+      )
+
+      var quadChanged = 0
+      var stateChanged = if lsExhausted: 1'i32 else: 0'i32
+      for efcid in 0 ..< nefc:
+        let oldState = efcState[efcOff + efcid]
+        let dVal = efcD[efcOff + efcid]
+        let fVal = if efcid >= ne and efcid < nenf: efcFrictionloss[efcOff + efcid] else: 0.0'f32
+        let (force, newState) = evalPyramidalRow(efcid, ne, nenf, jarefL[efcid], dVal, fVal)
+        efcForce[efcOff + efcid] = force
+        efcState[efcOff + efcid] = newState
+        if (oldState == Quadratic) != (newState == Quadratic):
+          quadChangedL[quadChanged] = int32(efcid)
+          inc quadChanged
+        if oldState != newState:
+          inc stateChanged
+
+      if stateChanged == 0:
+        searchUnchanged = true
+        let sigma = gradScale
+        let newSigma = sigma - alphaVal
+        let ratio = if sigma != 0.0'f32: newSigma / sigma else: 0.0'f32
+        let ratioSq = ratio * ratio
+        gDot *= ratioSq
+        newtonDecrement *= ratioSq
+        gradScale = newSigma
+      else:
+        searchUnchanged = false
+        gradScale = 1.0'f32
+        zeroMem(addr qfrcConstraint[qcOff], nv * sizeof(float32))
+        for efcid in 0 ..< nefc:
+          let force = efcForce[efcOff + efcid]
+          if force != 0.0'f32:
+            let jRow = efcid * nvPad
+            let rn = int(rowNnzL[efcid])
+            let cBase = efcid * nv
+            for k in 0 ..< rn:
+              let col = int(rowColsL[cBase + k])
+              qfrcConstraint[qcOff + col] += force * jLocal[jRow + col]
+
+        var gDotIter = 0.0'f32
+        for i in 0 ..< nv:
+          let g = efcMa[maOff + i] - qfrcSmooth[qsOff + i] - qfrcConstraint[qcOff + i]
+          gradL[i] = g
+          gDotIter += g * g
+        gDot = gDotIter
+
+        let earlyImpr = improvement * invScale
+        let earlyGrad = sqrt(gDot) * invScale
+        let earlyDone =
+          (alphaVal == 0.0'f32) or
+          (earlyImpr > 0.0'f32 and earlyImpr < tolerance) or
+          (earlyGrad < tolerance)
+        if earlyDone or int(solverNiter) + 1 == optIterations:
+          solverNiter += 1
+          if not earlyDone:
+            overflow[w] = overflow[w] or OverflowIterations
+          break
+
+        if quadChanged > 0:
+          if not hBuilt:
+            hBuilt = true
+            zeroMem(hLocal, nv * nvPad * sizeof(float32))
+            for e in 0 ..< nC:
+              let mVal = M[mOff + e]
+              if mVal != 0.0'f32:
+                hLocal[int(mColind[e]) * nvPad + int(mHinitI[e])] += mVal
+          usingBx = false
+          for cIdx in 0 ..< quadChanged:
+            let efcid = int(quadChangedL[cIdx])
+            let dVal = efcD[efcOff + efcid]
+            let dk = if efcState[efcOff + efcid] == Quadratic: dVal else: -dVal
+            if dk == 0.0'f32: continue
+            let rn = int(rowNnzL[efcid])
+            if rn == 0: continue
+            let jk = efcid * nvPad
+            let cBase = efcid * nv
+            let cMax = int(rowColsL[cBase + rn - 1]) + 1
+            when defined(arm64) or defined(aarch64):
+              for ki in 0 ..< rn:
+                let i = int(rowColsL[cBase + ki])
+                let ji = dk * jLocal[jk + i]
+                if ji == 0.0'f32: continue
+                let hRow = i * nvPad
+                if (rn - ki) * 2 >= cMax - i:
+                  var j = i
+                  let jiVec = vdupq_n_f32(ji)
+                  while j + 4 <= cMax:
+                    let hv = vld1q_f32(addr hLocal[hRow + j])
+                    let jv = vld1q_f32(addr jLocal[jk + j])
+                    vst1q_f32(addr hLocal[hRow + j], vaddq_f32(hv, vmulq_f32(jiVec, jv)))
+                    j += 4
+                  while j < cMax:
+                    hLocal[hRow + j] += ji * jLocal[jk + j]
+                    inc j
+                else:
+                  for kj in ki ..< rn:
+                    let jj = int(rowColsL[cBase + kj])
+                    hLocal[hRow + jj] += ji * jLocal[jk + jj]
+            else:
+              for ki in 0 ..< rn:
+                let i = int(rowColsL[cBase + ki])
+                let ji = dk * jLocal[jk + i]
+                if ji == 0.0'f32: continue
+                let hRow = i * nvPad
+                for kj in ki ..< rn:
+                  let jj = int(rowColsL[cBase + kj])
+                  hLocal[hRow + jj] += ji * jLocal[jk + jj]
+          for i in 0 ..< nv:
+            let rowOff = i * nvPad + i
+            copyMem(addr factorPtr[rowOff], addr hLocal[rowOff], (nv - i) * sizeof(float32))
+          choleskyFactorizeEnv(factorPtr, nv, nvPad, hRowEndPtr)
+
+        for i in 0 ..< nv: searchL[i] = gradL[i]
+        if usingBx:
+          choleskySolveEnv(bxL, nv, nv, searchL, mRowEndPtr)
+        else:
+          choleskySolveEnv(factorPtr, nv, nvPad, searchL, hRowEndPtr)
+
+        var sdIter = 0.0'f32
+        var ndIter = 0.0'f32
+        for i in 0 ..< nv:
+          let xi = searchL[i]
+          sdIter += xi * xi
+          ndIter += gradL[i] * xi
+          searchL[i] = -xi
+        searchDot = sdIter
+        newtonDecrement = ndIter
+
+      solverNiter += 1
+      let impr = improvement * invScale
+      let gradNorm = sqrt(gDot) * invScale
+      let modelImpr = 0.5'f32 * newtonDecrement * invScale
+      let isDone =
+        (alphaVal == 0.0'f32) or
+        (impr > 0.0'f32 and impr < tolerance) or
+        (gradNorm < tolerance) or
+        (modelImpr < tolerance)
+      if isDone or int(solverNiter) == optIterations:
+        if not isDone and int(solverNiter) == optIterations:
+          overflow[w] = overflow[w] or OverflowIterations
+        break
+
+    solverNiterArr[w] = solverNiter
+    for i in 0 ..< nv:
+      qfrcConstraint[qcOff + i] = efcMa[maOff + i] - qfrcSmooth[qsOff + i] - gradScale * gradL[i]
+
+  # 13. Euler Integration (implicit damping when enabled) + Advance + Time + Warmstart
+  var qaccAdv = qacc
+  var qaccAdvOff = qaOff
+  if (disableflags and (DisableEulerdamp or DisableDamper)) == 0:
+    let dofDamping = toPtr[float32](d.dofDamping)
+    let dofDampPoly = toPtr[float32](d.dofDampingPoly)
+    let mRownnz = toPtr[int32](d.mRownnz)
+    let mRowadr = toPtr[int32](d.mRowadr)
+    let dmRow = mRow(d, ML_DOF_DAMPING, w)
+    let dpRow = mRow(d, ML_DOF_DAMPPOLY, w)
+    copyMem(addr mDampL[0], addr M[w * nC], nC * sizeof(float32))
+    for i in 0 ..< nv:
+      let damp = dofDamping[dmRow + i]
+      let dp0 = dofDampPoly[dpRow + i * 2]
+      let dp1 = dofDampPoly[dpRow + i * 2 + 1]
+      let deriv = polyForceDeriv(damp, dp0, dp1, qvel[qvOff + i], true)
+      let adr = int(mRowadr[i]) + int(mRownnz[i]) - 1
+      mDampL[adr] += dt * deriv
+    discard stepFactorSolveTiles(
+      d, 0, mDampL, at(efcMa, w * int(d.maStride)), 0,
+      qldScratchL, diagScratchL, qaccEulL,
+      0, 0, 0, bxL, mRowEndPtr, writeQld = false,
+    )
+    qaccAdv = qaccEulL
+    qaccAdvOff = 0
+
+  for df in 0 ..< nv:
+    qvel[qvOff + df] += qaccAdv[qaccAdvOff + df] * dt
+
+  let jntQposadr = toPtr[int32](d.jntQposadr)
+  let jntDofadr = toPtr[int32](d.jntDofadr)
+  for jnt in 0 ..< njnt:
+    let jt = jntType[jnt]
+    let qadr = int(jntQposadr[jnt])
+    let dadr = int(jntDofadr[jnt])
+    if jt == JointTypeFree:
+      qpos[qpOff + qadr] += qvel[qvOff + dadr] * dt
+      qpos[qpOff + qadr + 1] += qvel[qvOff + dadr + 1] * dt
+      qpos[qpOff + qadr + 2] += qvel[qvOff + dadr + 2] * dt
+      let q = kgQuat(qpos, qpOff + qadr + 3)
+      let vang = kgVec3(qvel, qvOff + dadr + 3)
+      let qn = quatIntegrate(q, vang, dt)
+      qpos[qpOff + qadr + 3] = qn[0]; qpos[qpOff + qadr + 4] = qn[1]
+      qpos[qpOff + qadr + 5] = qn[2]; qpos[qpOff + qadr + 6] = qn[3]
+    elif jt == JointTypeBall:
+      let q = kgQuat(qpos, qpOff + qadr)
+      let vang = kgVec3(qvel, qvOff + dadr)
+      let qn = quatIntegrate(q, vang, dt)
+      qpos[qpOff + qadr] = qn[0]; qpos[qpOff + qadr + 1] = qn[1]
+      qpos[qpOff + qadr + 2] = qn[2]; qpos[qpOff + qadr + 3] = qn[3]
+    else:
+      qpos[qpOff + qadr] += dt * qvel[qvOff + dadr]
+
+  timeArr[w] = timeArr[w] + dt
+  if int(nefcCnt) > njmax:
+    overflow[w] = overflow[w] or OverflowNeFc
+  elif int(nefcCnt) > 0 and isSparse and int(efcNnzCnt) > njmaxNnz:
+    overflow[w] = overflow[w] or OverflowNjmaxNnz
+
+  copyMem(addr qaccWarmstart[w * int(d.qaccWarmstartStride)], addr qacc[qaOff], nv * sizeof(float32))
+
+proc stepFusedWorker(arg: pointer, tid, nthreads: int) {.nimcall, gcsafe.} =
+  let rc = cast[ptr StepRunCtx](arg)
+  let d = rc.d
+  let nworld = int(d.nworld)
+  let nv = int(d.nv)
+  let nvPad = int(d.nvPad)
+  let njmax = max(1, int(d.njmax))
+  let nC = max(1, int(d.nC))
+  let qldLen = max(1, int(d.qldLen))
+  let ntree = max(1, int(d.ntree))
+  let maxArea = max(1, nv * nv)
+  let isSparse = (d.flagsBits and StepFlagSparse) != 0
+  let jLen = if isSparse: 1 else: njmax * max(1, nvPad)
+  let conCap = max(1, rc.conCap)
+
+  let fltNeed =
+    2 * nv * nvPad + jLen + 2 * njmax + 3 * nv + maxArea + nC + qldLen + 2 * nv + 7 * nv + 4 * ntree +
+    conCap * FusedConFltStride
+  let fScr = scratchNoZero(stepThreadFlt, fltNeed)
+  var fo = 0
+  let hLocal = at(fScr, fo); fo += nv * nvPad
+  let factorPtr = at(fScr, fo); fo += nv * nvPad
+  let jLocal = at(fScr, fo); fo += jLen
+  let jarefL = at(fScr, fo); fo += njmax
+  let jvL = at(fScr, fo); fo += njmax
+  let searchL = at(fScr, fo); fo += nv
+  let mvL = at(fScr, fo); fo += nv
+  let gradL = at(fScr, fo); fo += nv
+  let bxL = at(fScr, fo); fo += maxArea
+  let mDampL = at(fScr, fo); fo += nC
+  let qldScratchL = at(fScr, fo); fo += qldLen
+  let diagScratchL = at(fScr, fo); fo += nv
+  let qaccEulL = at(fScr, fo); fo += nv
+  let projL = at(fScr, fo); fo += 7 * nv
+  let treeCenterL = at(fScr, fo); fo += 3 * ntree
+  let treeRadL = at(fScr, fo); fo += ntree
+  let conFL = at(fScr, fo); fo += conCap * FusedConFltStride
+
+  let treeOvInts = (ntree * ntree + 3) div 4
+  let intNeed = 2 * njmax + njmax * max(1, nv) + conCap * FusedConIntStride + treeOvInts
+  let iScr = scratchIntNoZero(stepThreadInt, intNeed)
+  var io = 0
+  let quadChangedL = cast[ptr UncheckedArray[int32]](addr iScr[io]); io += njmax
+  let rowNnzL = cast[ptr UncheckedArray[int32]](addr iScr[io]); io += njmax
+  let rowColsL = cast[ptr UncheckedArray[int32]](addr iScr[io]); io += njmax * max(1, nv)
+  let conIL = cast[ptr UncheckedArray[int32]](addr iScr[io]); io += conCap * FusedConIntStride
+  let treeOverlapL = cast[ptr UncheckedArray[uint8]](addr iScr[io])
+
+  let startW = if rc.fromConstraintOnly: rc.firstOverflowWorld else: 0
+  let remWorlds = nworld - startW
+  let chunk = if remWorlds <= 64: 1 elif remWorlds <= 512: 2 else: 4
+
+  while true:
+    let first = startW + pool.nextTask.fetchAdd(chunk, moRelaxed)
+    if first >= nworld:
+      break
+    if not rc.fromConstraintOnly and rc.capExceeded.load(moRelaxed) != 0:
+      break
+    let last = min(nworld, first + chunk)
+    for w in first ..< last:
+      if not rc.fromConstraintOnly:
+        rc.wMaxCon[w] = int32(rc.conCap)
+      stepWorldRun(
+        rc, w, high(int),
+        hLocal, factorPtr, jLocal, jarefL, jvL, searchL, mvL, gradL,
+        bxL, mDampL, qldScratchL, diagScratchL, qaccEulL, projL, conFL,
+        quadChangedL, rowNnzL, rowColsL, conIL, treeCenterL, treeRadL, treeOverlapL,
+      )
+
+proc stepScatterContactsWorker(arg: pointer, tid, nthreads: int) {.nimcall, gcsafe.} =
+  let rc = cast[ptr StepRunCtx](arg)
+  let d = rc.d
+  let nworld = int(d.nworld)
+  let naconmax = int(d.naconmax)
+  let njmax = int(d.njmax)
+  let nmaxdim = int(d.nmaxdim)
+  let cDist = toPtr[float32](d.contactDist)
+  let cPos = toPtr[float32](d.contactPos)
+  let cFrame = toPtr[float32](d.contactFrame)
+  let cMargin = toPtr[float32](d.contactIncludemargin)
+  let cFric = toPtr[float32](d.contactFriction)
+  let cSolref = toPtr[float32](d.contactSolref)
+  let cSolrefFric = toPtr[float32](d.contactSolreffriction)
+  let cSolimp = toPtr[float32](d.contactSolimp)
+  let cAdh = toPtr[float32](d.contactAdhesion)
+  let cDim = toPtr[int32](d.contactDim)
+  let cGeom = toPtr[int32](d.contactGeom)
+  let cEfcAddr = toPtr[int32](d.contactEfcAddress)
+  let cWorld = toPtr[int32](d.contactWorldid)
+  let cType = toPtr[int32](d.contactType)
+  let cGci = toPtr[int32](d.contactGeomCollisionId)
+  let efcIdArr = toPtr[int32](d.efcId)
+
+  let chunk = max(1, (nworld + nthreads * 4 - 1) div (nthreads * 4))
+  while true:
+    let first = pool.nextTask.fetchAdd(chunk, moRelaxed)
+    if first >= nworld:
+      break
+    let last = min(nworld, first + chunk)
+    for w in first ..< last:
+      let cnt = int(rc.wMaxCon[w])
+      if cnt <= 0:
+        continue
+      let baseSlot = int(rc.wConBase[w])
+      let aOff = int(rc.wArenaOff[w])
+      let wConFBase = aOff * FusedConFltStride
+      let wConIBase = aOff * FusedConIntStride
+      let efcOff = w * njmax
+      for lc in 0 ..< cnt:
+        let slot = baseSlot + lc
+        if slot >= naconmax:
+          break
+        let cf = wConFBase + lc * FusedConFltStride
+        let ciOff = wConIBase + lc * FusedConIntStride
+        cDist[slot] = rc.conFbuf[cf + 0]
+        cPos[slot * 3] = rc.conFbuf[cf + 1]
+        cPos[slot * 3 + 1] = rc.conFbuf[cf + 2]
+        cPos[slot * 3 + 2] = rc.conFbuf[cf + 3]
+        for k in 0 ..< 9: cFrame[slot * 9 + k] = rc.conFbuf[cf + 4 + k]
+        cMargin[slot] = rc.conFbuf[cf + 13]
+        for k in 0 ..< 5: cFric[slot * 5 + k] = rc.conFbuf[cf + 15 + k]
+        cSolref[slot * 2] = rc.conFbuf[cf + 20]
+        cSolref[slot * 2 + 1] = rc.conFbuf[cf + 21]
+        cSolrefFric[slot * 2] = rc.conFbuf[cf + 22]
+        cSolrefFric[slot * 2 + 1] = rc.conFbuf[cf + 23]
+        for k in 0 ..< 5: cSolimp[slot * 5 + k] = rc.conFbuf[cf + 24 + k]
+        cAdh[slot] = rc.conFbuf[cf + 29]
+        cGci[slot] = int32(rc.conFbuf[cf + 30])
+        let condim = int(rc.conIbuf[ciOff + 0])
+        cDim[slot] = int32(condim)
+        cGeom[slot * 2] = rc.conIbuf[ciOff + 1]
+        cGeom[slot * 2 + 1] = rc.conIbuf[ciOff + 2]
+        cWorld[slot] = int32(w)
+        cType[slot] = rc.conIbuf[ciOff + 3]
+        let baseEfc = int(rc.conIbuf[ciOff + 4])
+        for k in 0 ..< nmaxdim:
+          cEfcAddr[slot * nmaxdim + k] = -1'i32
+        if baseEfc >= 0:
+          let ndim = if condim == 1: 1 else: 2 * (condim - 1)
+          for dim in 0 ..< min(ndim, nmaxdim):
+            let efcid = baseEfc + dim
+            if efcid < njmax:
+              cEfcAddr[slot * nmaxdim + dim] = int32(efcid)
+              efcIdArr[efcOff + efcid] = int32(slot)
+
+proc stepEulerFused*(descAddr: uint64): void {.exportpy: "step_euler_fused".} =
+  let d = cast[ptr StepEulerDesc](descAddr)
+  let nworld = int(d.nworld)
+  if nworld <= 0:
+    return
+  let nq = int(d.nq)
+  let nv = int(d.nv)
+  let naconmax = int(d.naconmax)
+  let runCollision = (d.flagsBits and StepFlagCollision) != 0
+  let perWorldSafe = naconmax div max(1, nworld)
+  let needBackup = runCollision and (perWorldSafe < 32 or int(d.nxnPairs) > 2000)
+  var conCap = if runCollision: max(128, min(512, perWorldSafe * 2 + 32)) else: 1
+  var arenaCap = if runCollision: max(1024, naconmax + nworld * 16 + 256) else: 1
+
+  if stepWorldMeta.len < nworld * 5:
+    stepWorldMeta.setLen(nworld * 5)
+  if needBackup:
+    if stepBackupFlt.len < nworld * (nq + 2 * nv + 1):
+      stepBackupFlt.setLen(nworld * (nq + 2 * nv + 1))
+    if stepBackupOvf.len < nworld:
+      stepBackupOvf.setLen(nworld)
+
+  var rc: StepRunCtx
+  while true:
+    if runCollision:
+      if stepConFbuf.len < arenaCap * FusedConFltStride:
+        stepConFbuf.setLen(arenaCap * FusedConFltStride)
+      if stepConIbuf.len < arenaCap * FusedConIntStride:
+        stepConIbuf.setLen(arenaCap * FusedConIntStride)
+
+    rc = StepRunCtx(
+      d: d, conCap: conCap, arenaCap: arenaCap, needBackup: needBackup,
+      fromConstraintOnly: false, firstOverflowWorld: nworld,
+      conFbuf: (if runCollision: cast[ptr UncheckedArray[float32]](addr stepConFbuf[0]) else: nil),
+      conIbuf: (if runCollision: cast[ptr UncheckedArray[int32]](addr stepConIbuf[0]) else: nil),
+      wNcoll: cast[ptr UncheckedArray[int32]](addr stepWorldMeta[0]),
+      wNcon: cast[ptr UncheckedArray[int32]](addr stepWorldMeta[nworld]),
+      wMaxCon: cast[ptr UncheckedArray[int32]](addr stepWorldMeta[2 * nworld]),
+      wConBase: cast[ptr UncheckedArray[int32]](addr stepWorldMeta[3 * nworld]),
+      wArenaOff: cast[ptr UncheckedArray[int32]](addr stepWorldMeta[4 * nworld]),
+      backupFlt: (if needBackup: cast[ptr UncheckedArray[float32]](addr stepBackupFlt[0]) else: nil),
+      backupOvf: (if needBackup: cast[ptr UncheckedArray[int32]](addr stepBackupOvf[0]) else: nil),
+    )
+    rc.arenaUsed.store(0, moRelaxed)
+    rc.capExceeded.store(0, moRelaxed)
+
+    if pool == nil:
+      initPool()
+    runJob(stepFusedWorker, addr rc, nworld)
+
+    if rc.capExceeded.load(moRelaxed) == 0:
+      break
+    if needBackup:
+      let qpos = toPtr[float32](d.qpos)
+      let qvel = toPtr[float32](d.qvel)
+      let qws = toPtr[float32](d.qaccWarmstart)
+      let timeArr = toPtr[float32](d.time)
+      let overflow = toPtr[int32](d.overflow)
+      for w in 0 ..< nworld:
+        let bOff = w * (nq + 2 * nv + 1)
+        copyMem(addr qpos[w * int(d.qposStride)], addr rc.backupFlt[bOff], nq * sizeof(float32))
+        copyMem(addr qvel[w * int(d.qvelStride)], addr rc.backupFlt[bOff + nq], nv * sizeof(float32))
+        copyMem(addr qws[w * int(d.qaccWarmstartStride)], addr rc.backupFlt[bOff + nq + nv], nv * sizeof(float32))
+        timeArr[w] = rc.backupFlt[bOff + nq + 2 * nv]
+        overflow[w] = rc.backupOvf[w]
+    conCap *= 2
+    arenaCap *= 2
+
+  let ncollPtr = toPtr[int32](d.ncollision)
+  let naconPtr = toPtr[int32](d.nacon)
+  if not runCollision:
+    if naconPtr != nil:
+      naconPtr[0] = 0'i32
+    return
+
+  var totalColl = 0
+  var totalCon = 0
+  var firstOvf = nworld
+  for w in 0 ..< nworld:
+    let c0 = totalColl
+    let k0 = totalCon
+    rc.wConBase[w] = int32(k0)
+    totalColl += int(rc.wNcoll[w])
+    let rawCon = int(rc.wNcon[w])
+    if c0 + int(rc.wNcoll[w]) > naconmax or k0 + rawCon > naconmax:
+      if w < firstOvf:
+        firstOvf = w
+    let allowedCon = max(0, min(rawCon, naconmax - k0))
+    rc.wMaxCon[w] = int32(allowedCon)
+    totalCon += rawCon
+
+  ncollPtr[0] = int32(totalColl)
+  if firstOvf < nworld and needBackup:
+    let qpos = toPtr[float32](d.qpos)
+    let qvel = toPtr[float32](d.qvel)
+    let qws = toPtr[float32](d.qaccWarmstart)
+    let timeArr = toPtr[float32](d.time)
+    let overflow = toPtr[int32](d.overflow)
+    var runColl = 0
+    var runCon = 0
+    for w in 0 ..< nworld:
+      if w >= firstOvf:
+        let bOff = w * (nq + 2 * nv + 1)
+        copyMem(addr qpos[w * int(d.qposStride)], addr rc.backupFlt[bOff], nq * sizeof(float32))
+        copyMem(addr qvel[w * int(d.qvelStride)], addr rc.backupFlt[bOff + nq], nv * sizeof(float32))
+        copyMem(addr qws[w * int(d.qaccWarmstartStride)], addr rc.backupFlt[bOff + nq + nv], nv * sizeof(float32))
+        timeArr[w] = rc.backupFlt[bOff + nq + 2 * nv]
+        overflow[w] = rc.backupOvf[w]
+        let maxCollW = max(0, naconmax - runColl)
+        if maxCollW < int(rc.wNcoll[w]):
+          let nvPad = int(d.nvPad)
+          let njmax = max(1, int(d.njmax))
+          let nC = max(1, int(d.nC))
+          let qldLen = max(1, int(d.qldLen))
+          let ntree = max(1, int(d.ntree))
+          let maxArea = max(1, nv * nv)
+          let fltNeed = 2 * nv * nvPad + 1 + 2 * njmax + 3 * nv + maxArea + nC + qldLen + 2 * nv + 7 * nv + 4 * ntree + conCap * FusedConFltStride
+          let fs = scratchNoZero(stepThreadFlt, fltNeed)
+          let is2 = scratchIntNoZero(stepThreadInt, 2 * njmax + njmax * max(1, nv) + conCap * FusedConIntStride + ((ntree * ntree + 3) div 4))
+          var fo = 0
+          let hL = at(fs, fo); fo += nv * nvPad
+          let fP = at(fs, fo); fo += nv * nvPad
+          let jL = at(fs, fo); fo += 1
+          let jrL = at(fs, fo); fo += njmax
+          let jvL = at(fs, fo); fo += njmax
+          let sL = at(fs, fo); fo += nv
+          let mL = at(fs, fo); fo += nv
+          let gL = at(fs, fo); fo += nv
+          let bx = at(fs, fo); fo += maxArea
+          let md = at(fs, fo); fo += nC
+          let ql = at(fs, fo); fo += qldLen
+          let dg = at(fs, fo); fo += nv
+          let qe = at(fs, fo); fo += nv
+          let pj = at(fs, fo); fo += 7 * nv
+          let tc = at(fs, fo); fo += 3 * ntree
+          let tr = at(fs, fo); fo += ntree
+          let cFL = at(fs, fo)
+          var io2 = 0
+          let qcL = cast[ptr UncheckedArray[int32]](addr is2[io2]); io2 += njmax
+          let rnL = cast[ptr UncheckedArray[int32]](addr is2[io2]); io2 += njmax
+          let rcL = cast[ptr UncheckedArray[int32]](addr is2[io2]); io2 += njmax * max(1, nv)
+          let cIL = cast[ptr UncheckedArray[int32]](addr is2[io2]); io2 += conCap * FusedConIntStride
+          let toL = cast[ptr UncheckedArray[uint8]](addr is2[io2])
+          rc.fromConstraintOnly = false
+          stepWorldRun(
+            addr rc, w, maxCollW,
+            hL, fP, jL, jrL, jvL, sL, mL, gL, bx, md, ql, dg, qe, pj, cFL,
+            qcL, rnL, rcL, cIL, tc, tr, toL,
+            countOnly = true,
+          )
+      rc.wConBase[w] = int32(runCon)
+      let allowed = max(0, min(int(rc.wNcon[w]), naconmax - runCon))
+      rc.wMaxCon[w] = int32(allowed)
+      runColl += int(rc.wNcoll[w])
+      runCon += int(rc.wNcon[w])
+    totalCon = runCon
+    rc.fromConstraintOnly = true
+    rc.firstOverflowWorld = firstOvf
+    runJob(stepFusedWorker, addr rc, nworld - firstOvf)
+
+  naconPtr[0] = int32(totalCon)
+  if totalColl > naconmax or totalCon > naconmax:
+    let overflow = toPtr[int32](d.overflow)
+    var bits = 0'i32
+    if totalColl > naconmax: bits = bits or OverflowBroadphase
+    if totalCon > naconmax: bits = bits or OverflowNarrowphase
+    for w in 0 ..< nworld:
+      overflow[w] = overflow[w] or bits
+
+  let storedCon = min(totalCon, naconmax)
+  if storedCon > 0:
+    runJob(stepScatterContactsWorker, addr rc, if storedCon >= 128: nworld else: 1)

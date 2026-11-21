@@ -58,6 +58,8 @@ FAST_PATHS = (
   "actuator_velocity_dense",
   "actuator_force_dense",
   "newton_solve_sparse",
+  "newton_solve_sparse_exact",
+  "step_euler_fused",
 )
 
 SCENES = (
@@ -177,6 +179,81 @@ class CpuSparseNewtonTest(unittest.TestCase):
     self.assertGreater(calls[0], 0, "sparse Newton fast path did not engage")
     np.testing.assert_allclose(fast[0], stock[0], atol=1e-4, rtol=0)
     np.testing.assert_allclose(fast[1], stock[1], atol=1e-3, rtol=0)
+
+  def test_sparse_exact_newton_bit_exact(self):
+    """The default exact sparse Newton matches stock kernels bitwise when unfused."""
+    if not wp.get_device().is_cpu:
+      self.skipTest("CPU backend only")
+    if nim_cpu.get_ops() is None:
+      self.skipTest("Nim fast paths unavailable")
+
+    scene = "mujoco_warp/test_data/humanoid/n_humanoid.xml"
+    orig_enabled = nim_cpu.enabled
+    try:
+      nim_cpu.enabled = lambda name: name != "step_euler_fused"
+      with_exact, counts = _run_scene(scene, nworld=2, steps=5, solver_only=False)
+    finally:
+      nim_cpu.enabled = orig_enabled
+    without_fast, _ = _run_scene(scene, nworld=2, steps=5, solver_only=True)
+    self.assertGreater(counts["newton_solve_sparse_exact"], 0, "newton_solve_sparse_exact did not engage")
+    np.testing.assert_array_equal(with_exact[0], without_fast[0])
+    np.testing.assert_array_equal(with_exact[1], without_fast[1])
+
+
+class CpuFusedStepOverflowAndDataTest(unittest.TestCase):
+  """Verifies step_euler_fused full Data parity and overflow fallback bit-exactness."""
+
+  def test_fused_step_data_and_overflow_bit_exact(self):
+    """Fused step matches stock Data fields bitwise, including simultaneous overflow."""
+    if not wp.get_device().is_cpu:
+      self.skipTest("CPU backend only")
+    if nim_cpu.get_ops() is None:
+      self.skipTest("Nim fast paths unavailable")
+
+    cases = (
+      ("mujoco_warp/test_data/humanoid/humanoid.xml", {}),
+      ("mujoco_warp/test_data/humanoid/humanoid.xml", {"nconmax": 2, "njmax": 16}),
+      ("mujoco_warp/test_data/humanoid/n_humanoid.xml", {}),
+      ("mujoco_warp/test_data/humanoid/n_humanoid.xml", {"nconmax": 4, "njmax": 16}),
+    )
+    for scene, dkw in cases:
+      with self.subTest(scene=scene, data_kwargs=dkw):
+        mjm = mujoco.MjModel.from_xml_path(scene)
+        m = mujoco_warp.put_model(mjm)
+        m.opt.warn_overflow = 0
+
+        def run_mode(disable_fast: bool):
+          d = mujoco_warp.make_data(mjm, nworld=3, **dkw)
+          rng = np.random.default_rng(42)
+          mujoco_warp.reset_data(m, d)
+          d.qpos.numpy()[:] += rng.normal(0, 0.01, d.qpos.shape).astype(np.float32)
+          d.qvel.numpy()[:] += rng.normal(0, 0.1, d.qvel.shape).astype(np.float32)
+          d.ctrl.numpy()[:] = rng.uniform(-1, 1, d.ctrl.shape).astype(np.float32)
+          orig = nim_cpu.enabled
+          if disable_fast:
+            nim_cpu.enabled = lambda name: name not in FAST_PATHS
+          try:
+            for _ in range(4):
+              mujoco_warp.step(m, d)
+          finally:
+            nim_cpu.enabled = orig
+          return d
+
+        d_fast = run_mode(False)
+        d_ref = run_mode(True)
+        attrs = (
+          "qpos", "qvel", "qacc", "qacc_warmstart", "qfrc_smooth", "qfrc_constraint",
+          "xpos", "xquat", "cvel", "nacon", "nefc",
+        )
+        for attr in attrs:
+          np.testing.assert_array_equal(
+            getattr(d_fast, attr).numpy(), getattr(d_ref, attr).numpy(), err_msg=f"{scene} {dkw}: {attr}"
+          )
+        nacon = int(d_ref.nacon.numpy()[0])
+        if nacon > 0:
+          lim = min(nacon, d_ref.naconmax)
+          np.testing.assert_array_equal(d_fast.contact.dist.numpy()[:lim], d_ref.contact.dist.numpy()[:lim])
+          np.testing.assert_array_equal(d_fast.contact.pos.numpy()[:lim], d_ref.contact.pos.numpy()[:lim])
 
 
 class NimporterFallbackTest(unittest.TestCase):
