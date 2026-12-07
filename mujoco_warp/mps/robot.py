@@ -749,6 +749,7 @@ class BatchedEngine:
     self._nw_buf = self._get_nw_buf(1)
     self._diag_state = None
     self._diag_dirty = False
+    self._kin_dirty = True
     self._M = None
     self._smooth = None
     self._qfrc_bias = None
@@ -930,6 +931,7 @@ class BatchedEngine:
       self.ctrl = mx_f32_arr(ctrl)
     self.warm = mx.zeros((self.nworld, self.nv), dtype=F)
     self._diag_dirty = False
+    self._kin_dirty = True
 
   def set_ctrl(self, ctrl):
     """NumPy or MLX in: (nworld, nu)."""
@@ -951,6 +953,7 @@ class BatchedEngine:
       flat = np.asarray(values, np.float32).reshape(len(idx), -1)
       self._mbf_np[idx, off : off + flat.shape[1]] = flat
     self._mbf_dirty = True
+    self._kin_dirty = True
 
   def flush_world_tables(self):
     """Upload the per-world tables after `set_world_tables` (no-op when clean)."""
@@ -980,6 +983,7 @@ class BatchedEngine:
     self.warm = mx.where(m2, mx.zeros_like(self.warm), self.warm)
     if ctrl is not None:
       self.ctrl = mx.where(m2, mx_f32_arr(ctrl), self.ctrl)
+    self._kin_dirty = True
 
   def get_state(self):
     """NumPy out (force-evaluates the pending graph): (qpos, qvel)."""
@@ -1093,6 +1097,17 @@ class BatchedEngine:
     self._diag_dirty = False
     self._dyn_dispatch_on(self.qpos, self.qvel, self.ctrl, kin)
 
+  def forward(self):
+    """Updates body and geom kinematics on GPU without advancing state."""
+    self._dyn_dispatch(kin=True)
+    self._kin_dirty = False
+
+  def make_renderer(self, mjm, **kwargs):
+    """Creates a `BatchedRenderer` bound to this engine's GPU state buffers."""
+    from .render import BatchedRenderer
+
+    return BatchedRenderer(mjm, self, **kwargs)
+
   # --------------------------------------------------------------- step
   def step(self, kin: bool = False, ctrl=None, substeps: int = 1):
     """Advances simulation (`substeps` steps); `kin=True` records validation intermediates."""
@@ -1100,6 +1115,7 @@ class BatchedEngine:
       self.set_ctrl(ctrl)
     if self._mbf_dirty:
       self.flush_world_tables()
+    self._kin_dirty = True
     nw = self.nworld
     if self.step_v3_fn is not None and not kin:
       use_v4 = (

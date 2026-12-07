@@ -4,14 +4,14 @@
 # default: full engine check (parallel tests + warp-CPU validation, ~12s)
 default: check
 
-# everything: tests in both solve layouts + numeric parity vs warp-CPU
+# everything: tests in both solve layouts + renderer tests + numeric parity vs warp-CPU
 check:
-  uv run pytest mujoco_warp/mps/robot_test.py -q -n 8
+  uv run pytest mujoco_warp/mps/robot_test.py mujoco_warp/mps/render_test.py -q -n 8
   just validate
 
-# engine test suite only (parallel)
+# engine + renderer test suite only (parallel)
 test:
-  uv run pytest mujoco_warp/mps/robot_test.py -q -n 8
+  uv run pytest mujoco_warp/mps/robot_test.py mujoco_warp/mps/render_test.py -q -n 8
 
 # numeric parity vs the warp-CPU backend (one-step elements, 100-step trajectories)
 validate:
