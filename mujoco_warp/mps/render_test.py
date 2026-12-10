@@ -327,3 +327,90 @@ def test_batched_16x16_throughput():
   ms = (time.perf_counter() - t0) * 1000.0 / 20.0
   assert rgb.shape == (1024, 16, 16, 3)
   assert ms < 50.0, f"expected fast Metal render, got {ms:.2f} ms/call"
+
+
+def test_multicam_stereo_parity_disparity_and_pose_update():
+  """Multi-camera render matches single-camera renders, MuJoCo rays, and stereo disparity."""
+  xml = """
+  <mujoco>
+    <option timestep="0.005" integrator="Euler"/>
+    <worldbody>
+      <geom name="floor" type="plane" size="0 0 0.1" rgba="0.2 0.25 0.3 1"/>
+      <geom name="pillar" type="box" pos="0.50 0.0 0.20" size="0.05 0.05 0.20" rgba="1 0.1 0.1 1" contype="0" conaffinity="0"/>
+      <body name="agent" pos="0 0 0.25">
+        <freejoint/>
+        <geom type="sphere" size="0.03" rgba="0.8 0.8 0.8 1"/>
+        <camera name="eye_left" pos="0.05 0.04 0" xyaxes="0 -1 0 0 0 1" fovy="70"/>
+        <camera name="eye_right" pos="0.05 -0.04 0" xyaxes="0 -1 0 0 0 1" fovy="70"/>
+      </body>
+      <camera name="world_cam" pos="0 0 0.50" xyaxes="0 -1 0 0 0 1" fovy="50"/>
+    </worldbody>
+  </mujoco>
+  """
+  mjm = mujoco.MjModel.from_xml_string(xml)
+  mjd = mujoco.MjData(mjm)
+  mujoco.mj_forward(mjm, mjd)
+
+  nw = 3
+  eng = BatchedEngine(mjm, nworld=nw)
+  qpos = np.tile(mjm.qpos0[None], (nw, 1))
+  qpos[1, 1] = 0.08  # shift world 1 laterally
+  qpos[2, 0] = -0.25  # move world 2 farther back
+  eng.set_state(qpos, np.zeros((nw, mjm.nv), dtype=np.float32))
+  eng.forward()
+
+  kw = dict(width=16, height=16, exclude_body_ids=(1,), max_depth=8.0, haze_dist=0.0)
+  rend_l = eng.make_renderer(mjm, camera="eye_left", **kw)
+  rend_r = eng.make_renderer(mjm, camera="eye_right", **kw)
+  rend_w = eng.make_renderer(mjm, camera="world_cam", **kw)
+  rend_multi = eng.make_renderer(mjm, camera=("eye_left", "eye_right", "world_cam"), **kw)
+
+  rgb_m, depth_m = rend_multi.render(eng, return_depth=True)
+  rgb_l, depth_l = rend_l.render(eng, return_depth=True)
+  rgb_r, depth_r = rend_r.render(eng, return_depth=True)
+  rgb_w, depth_w = rend_w.render(eng, return_depth=True)
+  mx.eval(rgb_m, depth_m, rgb_l, depth_l, rgb_r, depth_r, rgb_w, depth_w)
+
+  rgb_m_np = np.asarray(rgb_m)
+  depth_m_np = np.asarray(depth_m)
+  assert rgb_m_np.shape == (nw, 3, 16, 16, 3)
+  assert depth_m_np.shape == (nw, 3, 16, 16)
+
+  # Bit-exact parity with separate single-camera renderers (including mixed parent bodies & FOVs)
+  np.testing.assert_allclose(rgb_m_np[:, 0], np.asarray(rgb_l), atol=1e-6)
+  np.testing.assert_allclose(rgb_m_np[:, 1], np.asarray(rgb_r), atol=1e-6)
+  np.testing.assert_allclose(rgb_m_np[:, 2], np.asarray(rgb_w), atol=1e-6)
+  np.testing.assert_allclose(depth_m_np[:, 0], np.asarray(depth_l), atol=1e-6)
+  np.testing.assert_allclose(depth_m_np[:, 1], np.asarray(depth_r), atol=1e-6)
+  np.testing.assert_allclose(depth_m_np[:, 2], np.asarray(depth_w), atol=1e-6)
+
+  # Parity with MuJoCo mj_ray for both stereo eyes in world 0
+  for idx, cname in enumerate(("eye_left", "eye_right")):
+    cid = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_CAMERA, cname)
+    ref = _mujoco_ray_depth(mjm, mjd, cid, 16, 16, max_depth=8.0)
+    assert np.median(np.abs(depth_m_np[0, idx] - ref)) < 1e-4
+
+  # Physical stereo parallax: centered pillar shifts right in left eye, left in right eye
+  left_red = (rgb_m_np[0, 0, :, :, 0] - rgb_m_np[0, 0, :, :, 2]) > 0.35
+  right_red = (rgb_m_np[0, 1, :, :, 0] - rgb_m_np[0, 1, :, :, 2]) > 0.35
+  mean_col_l = float(np.where(left_red)[1].mean())
+  mean_col_r = float(np.where(right_red)[1].mean())
+  assert mean_col_l > mean_col_r + 1.0
+
+  # Independent pose & parent-body update on cam_idx=1 leaves cam_idx=0 unchanged
+  rend_multi.set_camera_pose(pos=[0.05, 0.04, 0.0], quat=mjm.cam_quat[0], cam_idx=1)
+  rgb_same = np.asarray(rend_multi.render(eng))
+  np.testing.assert_allclose(rgb_same[:, 0], rgb_same[:, 1], atol=1e-6)
+
+  rend_multi.set_camera_pose(pos=[0.0, 0.0, 0.50], quat=mjm.cam_quat[2], cam_body=0, cam_idx=1)
+  assert tuple(rend_multi.cam_bodies) == (1, 0, 0)
+  rgb_rebound = np.asarray(rend_multi.render(eng))
+  np.testing.assert_allclose(rgb_rebound[:, 0], np.asarray(rgb_l), atol=1e-6)
+
+  # Validation checks for multi-camera API
+  with pytest.raises(ValueError):
+    eng.make_renderer(mjm, camera=())
+  with pytest.raises(ValueError):
+    eng.make_renderer(mjm, camera=("eye_left", "eye_right"), fovy=(70.0,))
+  with pytest.raises(ValueError):
+    rend_multi.set_camera_pose(pos=[0.0, 0.0, 0.0], quat=[1.0, 0.0, 0.0, 0.0], cam_idx=3)

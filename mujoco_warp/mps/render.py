@@ -11,6 +11,10 @@ Example:
   eng = BatchedEngine(mjm, nworld=1024)
   renderer = eng.make_renderer(mjm, camera="head_camera", width=16, height=16)
   rgb, depth = renderer.render(eng, return_depth=True)  # (1024, 16, 16, 3), (1024, 16, 16)
+
+  # Stereoscopic / multi-camera batch in a single Metal kernel launch:
+  stereo = eng.make_renderer(mjm, camera=("left_eye", "right_eye"), width=16, height=16)
+  rgb_lr = stereo.render(eng)  # (1024, 2, 16, 16, 3)
 """
 
 from __future__ import annotations
@@ -57,6 +61,7 @@ _KERNEL_INPUTS = [
   "geom_types",
   "geom_rgba",
   "rays",
+  "cam_bodies",
   "cam_cfg",
   "shade_cfg",
   "cfg_i",
@@ -318,24 +323,29 @@ inline float r_box(
 
 def _render_kernel_source() -> str:
   # All problem dimensions travel in `cfg_i` so one compiled Metal binary serves
-  # arbitrary `(nworld, nbody, ngeom, k_geoms, n_pixels)` without cache collisions.
+  # arbitrary `(nworld, n_cams, nbody, ngeom, k_geoms, n_pixels)` without cache collisions.
   return f"""
   uint tid = thread_position_in_grid.x;
   int nworld = cfg_i[0];
   int mbf_stride = cfg_i[1];
   int gsize_off = cfg_i[2];
-  int cam_body = cfg_i[3];
+  int n_cams = cfg_i[3];
   int per_world_rgba = cfg_i[4];
   int nbody = cfg_i[5];
   int ngeom = cfg_i[6];
   int k_geoms = cfg_i[7];
   int n_pixels = cfg_i[8];
 
-  int total = nworld * n_pixels;
+  int total = nworld * n_cams * n_pixels;
   if ((int)tid >= total) return;
 
-  int w = (int)tid / n_pixels;
-  int p = (int)tid - w * n_pixels;
+  int wp = (int)tid / n_pixels;
+  int p = (int)tid - wp * n_pixels;
+  int w = wp / n_cams;
+  int v = wp - w * n_cams;
+
+  int cam_body = cam_bodies[v];
+  int cfg_off = v * 12;
 
   // Camera pose in world frame: parent body pose composed with local camera offset
   int bpos_off = (w * nbody + cam_body) * 3;
@@ -343,7 +353,7 @@ def _render_kernel_source() -> str:
   thread float bmat[9];
   for (int k = 0; k < 9; ++k) bmat[k] = xmat[bmat_off + k];
 
-  float3 cam_local_pos = float3(cam_cfg[0], cam_cfg[1], cam_cfg[2]);
+  float3 cam_local_pos = float3(cam_cfg[cfg_off + 0], cam_cfg[cfg_off + 1], cam_cfg[cfg_off + 2]);
   float3 ro = float3(xpos[bpos_off + 0], xpos[bpos_off + 1], xpos[bpos_off + 2]) + r_mat_vec(bmat, cam_local_pos);
 
   // cam_world_mat = bmat @ cam_local_mat (row-major 3x3)
@@ -351,13 +361,14 @@ def _render_kernel_source() -> str:
   for (int r = 0; r < 3; ++r) {{
     for (int c = 0; c < 3; ++c) {{
       cmat[r * 3 + c] =
-        bmat[r * 3 + 0] * cam_cfg[3 + 0 * 3 + c] +
-        bmat[r * 3 + 1] * cam_cfg[3 + 1 * 3 + c] +
-        bmat[r * 3 + 2] * cam_cfg[3 + 2 * 3 + c];
+        bmat[r * 3 + 0] * cam_cfg[cfg_off + 3 + 0 * 3 + c] +
+        bmat[r * 3 + 1] * cam_cfg[cfg_off + 3 + 1 * 3 + c] +
+        bmat[r * 3 + 2] * cam_cfg[cfg_off + 3 + 2 * 3 + c];
     }}
   }}
 
-  float3 rd_cam = float3(rays[p * 3 + 0], rays[p * 3 + 1], rays[p * 3 + 2]);
+  int ray_off = (v * n_pixels + p) * 3;
+  float3 rd_cam = float3(rays[ray_off + 0], rays[ray_off + 1], rays[ray_off + 2]);
   float3 rd = normalize(r_mat_vec(cmat, rd_cam));
 
   float znear = shade_cfg[0];
@@ -449,7 +460,7 @@ def _render_kernel_source() -> str:
     col = mix(sky_horizon, sky_zenith, t_sky);
   }}
 
-  int out_p = w * n_pixels + p;
+  int out_p = wp * n_pixels + p;
   rgb_out[out_p * 3 + 0] = col.x;
   rgb_out[out_p * 3 + 1] = col.y;
   rgb_out[out_p * 3 + 2] = col.z;
@@ -612,11 +623,41 @@ def _pack_shade_cfg(
   )
 
 
+def _is_seq(val) -> bool:
+  return isinstance(val, Sequence) and not isinstance(val, (str, bytes))
+
+
+def _expand_scalar_per_cam(val, n_cams: int, name: str) -> list:
+  if _is_seq(val) or isinstance(val, np.ndarray):
+    vals = list(val)
+    if len(vals) != n_cams:
+      raise ValueError(f"Expected {name} length {n_cams}, got {len(vals)}")
+    return vals
+  return [val] * n_cams
+
+
+def _expand_vec_per_cam(val, n_cams: int, dim: int, name: str) -> list:
+  if val is None:
+    return [None] * n_cams
+  if _is_seq(val) and any(v is None for v in val):
+    vals = list(val)
+    if len(vals) != n_cams:
+      raise ValueError(f"Expected {name} length {n_cams}, got {len(vals)}")
+    return [None if v is None else np.asarray(v, dtype=np.float32) for v in vals]
+  arr = np.asarray(val, dtype=np.float32)
+  if arr.ndim == 1 and arr.shape == (dim,):
+    return [arr] * n_cams
+  if arr.ndim == 2 and arr.shape == (n_cams, dim):
+    return [arr[i] for i in range(n_cams)]
+  raise ValueError(f"Expected {name} shape ({dim},) or ({n_cams}, {dim}), got {arr.shape}")
+
+
 class BatchedRenderer:
   """World-batched Metal/MLX ray-traced renderer for `BatchedEngine` scenes.
 
-  Renders RGB `(nworld, height, width, 3)` in `[0, 1]` and optional metric depth
-  `(nworld, height, width)` directly on Apple silicon GPU.
+  Renders RGB `(nworld, height, width, 3)` (or `(nworld, n_cams, height, width, 3)`
+  when `camera` is a sequence of cameras) in `[0, 1]`, plus optional metric depth,
+  directly on Apple silicon GPU.
   """
 
   def __init__(
@@ -624,13 +665,13 @@ class BatchedRenderer:
     mjm: mujoco.MjModel,
     eng,
     *,
-    camera: int | str | None = 0,
+    camera: int | str | Sequence[int | str] | None = 0,
     width: int = 16,
     height: int = 16,
-    fovy: float | None = None,
-    cam_body: int | None = None,
-    cam_pos: Sequence[float] | None = None,
-    cam_quat: Sequence[float] | None = None,
+    fovy: float | Sequence[float] | None = None,
+    cam_body: int | Sequence[int] | None = None,
+    cam_pos: Sequence[float] | Sequence[Sequence[float]] | None = None,
+    cam_quat: Sequence[float] | Sequence[Sequence[float]] | None = None,
     geom_ids: Sequence[int] | None = None,
     geom_groups: Sequence[int] = (0, 1, 2),
     exclude_body_ids: Sequence[int] = (),
@@ -666,13 +707,37 @@ class BatchedRenderer:
     self.gsize_off = int(eng.adr_f["geom_size"])
     self._cfg_cache: dict[tuple[int, int], mx.array] = {}
 
-    c_body, c_pos, c_quat, c_fovy = _resolve_camera(mjm, camera, cam_body, cam_pos, cam_quat, fovy)
-    if not (0.0 < c_fovy < 180.0):
-      raise ValueError(f"Expected fovy in (0, 180), got {c_fovy}")
+    if _is_seq(camera):
+      cameras = list(camera)
+      if not cameras:
+        raise ValueError("Expected non-empty camera sequence")
+      self.is_multicam = True
+    else:
+      cameras = [camera]
+      self.is_multicam = False
 
-    self.fovy = c_fovy
-    self.set_camera_pose(c_pos, c_quat, cam_body=c_body)
-    self._rays_mx = mx_f32_arr(_build_pinhole_rays(self.width, self.height, self.fovy))
+    self.num_cams = len(cameras)
+    bodies_in = _expand_scalar_per_cam(cam_body, self.num_cams, "cam_body")
+    fovys_in = _expand_scalar_per_cam(fovy, self.num_cams, "fovy")
+    poss_in = _expand_vec_per_cam(cam_pos, self.num_cams, 3, "cam_pos")
+    quats_in = _expand_vec_per_cam(cam_quat, self.num_cams, 4, "cam_quat")
+
+    self._cam_bodies_np = np.zeros(self.num_cams, dtype=np.int32)
+    self._cam_cfgs_np = np.zeros((self.num_cams, 12), dtype=np.float32)
+    fovys: list[float] = []
+    rays_list: list[np.ndarray] = []
+
+    for v, (cam, cb, cp, cq, fv) in enumerate(zip(cameras, bodies_in, poss_in, quats_in, fovys_in)):
+      c_body, c_pos, c_quat, c_fovy = _resolve_camera(mjm, cam, cb, cp, cq, fv)
+      if not (0.0 < c_fovy < 180.0):
+        raise ValueError(f"Expected fovy in (0, 180), got {c_fovy}")
+      fovys.append(c_fovy)
+      rays_list.append(_build_pinhole_rays(self.width, self.height, c_fovy))
+      self.set_camera_pose(c_pos, c_quat, cam_body=c_body, cam_idx=v)
+
+    self.fovys = tuple(fovys)
+    self.fovy = float(fovys[0])
+    self._rays_mx = mx_f32_arr(np.concatenate(rays_list, axis=0))
 
     selected = _select_geoms(mjm, geom_ids, geom_groups, exclude_body_ids)
     self.geom_ids = np.asarray(selected, dtype=np.int32)
@@ -737,14 +802,20 @@ class BatchedRenderer:
     pos: Sequence[float],
     quat: Sequence[float],
     cam_body: int | None = None,
+    cam_idx: int = 0,
   ) -> None:
-    """Updates local camera pose (and optionally its parent body)."""
+    """Updates local camera pose (and optionally its parent body) for `cam_idx`."""
+    cam_idx = int(cam_idx)
+    if not (0 <= cam_idx < self.num_cams):
+      raise ValueError(f"cam_idx {cam_idx} out of range [0, {self.num_cams})")
     if cam_body is not None:
       cam_body = int(cam_body)
       if not (0 <= cam_body < self.nbody):
         raise ValueError(f"cam_body {cam_body} out of range [0, {self.nbody})")
-      self.cam_body = cam_body
-      self._cfg_cache.clear()
+      self._cam_bodies_np[cam_idx] = cam_body
+      self.cam_bodies = self._cam_bodies_np.copy()
+      self.cam_body = int(self._cam_bodies_np[0])
+      self._cam_bodies_mx = mx_int_arr(self._cam_bodies_np)
     c_pos = np.asarray(pos, dtype=np.float32)
     c_quat = np.asarray(quat, dtype=np.float32)
     if c_pos.shape != (3,):
@@ -752,7 +823,8 @@ class BatchedRenderer:
     if c_quat.shape != (4,):
       raise ValueError(f"Expected cam_quat shape (4,), got {c_quat.shape}")
     c_mat = _quat_to_mat_np(c_quat).reshape(9)
-    self._cam_cfg_mx = mx_f32_arr(np.concatenate([c_pos, c_mat]))
+    self._cam_cfgs_np[cam_idx] = np.concatenate([c_pos, c_mat])
+    self._cam_cfg_mx = mx_f32_arr(self._cam_cfgs_np.reshape(-1))
 
   def render(self, eng, *, return_depth: bool = False):
     """Renders all worlds on GPU from `eng`'s latest kinematics.
@@ -761,8 +833,9 @@ class BatchedRenderer:
     since the last kinematics pass.
 
     Returns:
-      `rgb` of shape `(nworld, height, width, 3)` float32 in `[0, 1]`, or
-      `(rgb, depth)` where `depth` has shape `(nworld, height, width)` in meters.
+      `rgb` of shape `(nworld, height, width, 3)` float32 in `[0, 1]` (or
+      `(nworld, n_cams, height, width, 3)` for multi-camera renderers), or
+      `(rgb, depth)` where `depth` drops the trailing RGB channel.
     """
     if int(eng.nbody) != self.nbody or int(eng.ngeom) != self.ngeom:
       raise ValueError(
@@ -788,7 +861,7 @@ class BatchedRenderer:
             nw,
             stride,
             self.gsize_off,
-            self.cam_body,
+            self.num_cams,
             self._per_world_rgba,
             self.nbody,
             self.ngeom,
@@ -800,9 +873,10 @@ class BatchedRenderer:
       )
       self._cfg_cache[key] = cfg_i
 
-    total = nw * self.n_pixels
+    total = nw * self.num_cams * self.n_pixels
     tg = 64 if total >= 64 else max(1, total)
     grid_x = ((total + tg - 1) // tg) * tg
+    lead = (nw, self.num_cams) if self.is_multicam else (nw,)
 
     rgb, depth = self._kernel(
       inputs=[
@@ -815,13 +889,14 @@ class BatchedRenderer:
         self._geom_types_mx,
         self._geom_rgba_mx,
         self._rays_mx,
+        self._cam_bodies_mx,
         self._cam_cfg_mx,
         self._shade_cfg_mx,
         cfg_i,
       ],
       grid=(grid_x, 1, 1),
       threadgroup=(tg, 1, 1),
-      output_shapes=[(nw, self.height, self.width, 3), (nw, self.height, self.width)],
+      output_shapes=[(*lead, self.height, self.width, 3), (*lead, self.height, self.width)],
       output_dtypes=[mx.float32, mx.float32],
     )
     return (rgb, depth) if return_depth else rgb

@@ -115,6 +115,10 @@ Render world-batched RGB `(nworld, H, W, 3)` and optional metric depth `(nworld,
 ```python
 renderer = eng.make_renderer(mjm, camera="head_camera", width=16, height=16)
 rgb, depth = renderer.render(eng, return_depth=True)  # refreshes eng.forward() as needed
+
+# Stereoscopic / multi-camera batch in a single Metal kernel launch -> (nworld, n_cams, H, W, 3)
+stereo = eng.make_renderer(mjm, camera=("head_camera_left", "head_camera_right"), width=16, height=16)
+rgb_lr = stereo.render(eng)
 ```
 
 On an Apple M1 Pro, rendering 1,024 worlds at 16x16 RGB runs in ~1.2 ms/call (~850k frames/s).
